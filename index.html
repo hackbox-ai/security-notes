@@ -13,6 +13,7 @@ table{border-collapse:collapse;width:100%}
 th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
 ul{padding-left:1.2rem}li{margin:.35rem 0}
 a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
 footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
 </style>
 </head>
@@ -50,6 +51,7 @@ footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9re
 <p>Only for traffic that passes through it. A WAF protects what it sees; a shadow endpoint that bypasses the gateway is invisible to it in both directions — no protection, and no log line to tell you it exists.</p>
 <h2>Disclosure</h2>
 <p>HackBox builds automated penetration testing for web applications and APIs, and this article reflects what we see in the enumeration stage of those engagements. Product details are at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<nav class="more"><h2>More notes</h2><ul><li><a href="./multi-tenant-authorization.html">Multi-tenant authorization: how the tenant ID leaks</a> &mdash; tenant isolation in the URL, the token and the row</li></ul></nav>
 </article>
 <footer>Written by the team behind <a href="https://www.hackbox.ai">hackbox.ai</a> &middot; automated penetration testing at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a></footer>
 </body>
