@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Attack surface management: what your asset list missed</title>
+<meta name="description" content="Why asset inventories miss shadow APIs, dangling DNS and staging hosts, and the two numbers worth tracking instead of coverage percentages.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article>
+<h1>Attack surface management: what your asset list missed</h1>
+<p>A gateway log and a billing record disagreed. The gateway listed 41 endpoints for one service. The billing table had 44 line items, three of which were hitting an API host that no ticket, no runbook, and no architecture diagram mentioned. Nobody had broken anything. A team two quarters earlier had shipped an internal endpoint for a partner integration, wired it straight to the service behind the gateway, and then moved on. The gateway never learned about it, so the inventory never did either.</p>
+<p>That gap is the normal state of most estates, not an exception. Attack surface management gets treated as an inventory problem — count the assets, score them, hand the list to someone. The counting part is the easy half. The hard half is that the list has a half-life measured in sprints, and the things that join it unannounced are exactly the ones nobody wrote a ticket for.</p>
+<h2>Inventory is a snapshot; the surface is a stream</h2>
+<p>Every inventory answers the question "what did we have on the day we ran the scan". Nobody owns an endpoint because it appears in a CMDB. Endpoints appear because a deploy created a route, a feature flag flipped, a partner needed a webhook, or a contractor left a debug port bound to 0.0.0.0.</p>
+<p>The practical consequence: comparing this quarter's inventory to last quarter's tells you what changed on paper. It tells you nothing about what changed in the deploy pipeline. The two lists drift apart at the speed of your release cadence, and the drift is silent by design — the thing that isn't registered also isn't monitored, so it produces no alert when it starts behaving badly.</p>
+<p>One workable discipline is to treat the inventory as a diff rather than a document. Pull the route table from the running service, pull the ingress config from the gateway, pull the DNS zone, and compare all three every week. Whatever appears in one and not the others is the interesting set, and it is usually short enough to review by hand.</p>
+<h2>Shadow APIs: the ones that never touch the gateway</h2>
+<p>A shadow API is any endpoint reachable from the internet that your gateway, WAF, or API catalogue doesn't know exists. Three patterns produce most of them.</p>
+<p>The first is service-to-service calls that got promoted. A worker endpoint added for an internal batch job is fine while it sits behind a private load balancer. Then someone attaches it to the public listener during an incident, and it stays there because nothing in the incident checklist says to take it back off.</p>
+<p>The second is framework surface. Modern web frameworks ship routes nobody declared: health checks, metrics exporters, debug consoles, GraphQL introspection, admin scaffolds from a starter template. They are reachable the moment the app is, and they are rarely in the API spec because no human wrote them.</p>
+<p>The third is version sprawl. <code>/v1</code> gets a documented deprecation date, <code>/v2</code> launches, and <code>/v1</code> keeps running because two partners never migrated. Six months later <code>/v1</code> has no owner, no tests, and the oldest auth middleware in the codebase.</p>
+<h2>Dangling DNS and subdomains nobody owns</h2>
+<p>DNS outlives the projects that created it. A CNAME pointed at a marketing page that was decommissioned still resolves, and now points at whatever the hosting provider parked there. A subdomain delegated to an agency's CMS stays delegated after the contract ends.</p>
+<p>The reason this belongs in attack surface management rather than in a DNS hygiene ticket is scale: the zone file is the largest list of names your organisation publicly claims, and it is usually the least reviewed. Enumerating it is cheap. Deciding which of the 400 names still have an owner is the actual work, and it needs a name-by-name answer rather than a policy.</p>
+<h2>Test environments that hold production data</h2>
+<p>Staging stacks are the most common source of "how did they reach that" in postmortems. They are stood up with a copy of the production database because the tests needed realistic data, they sit on a subdomain with no authentication because the team got tired of logging in, and they are indexed by search engines because nothing told them not to be.</p>
+<p>In our own engagements the staging leak shows up more often than any injection bug, so it is worth checking for directly: for every non-production host you own, ask two questions. Does it answer without credentials? Does a query against it return rows that exist in production? If both answers are yes, you have a production data exposure with a staging label on it.</p>
+<ul><li><strong>Endpoint behind the gateway, undocumented route</strong> — no ticket, no spec entry, gateway config never updated. Check: diff the running route table against the gateway's route list.</li><li><strong>Framework-shipped routes (health, metrics, debug)</strong> — nobody declared them, so nobody registered them. Check: request the usual suspects on every public host and log status codes.</li><li><strong>Deprecated API version still serving traffic</strong> — owner left, deprecation date passed, nobody decommissioned. Check: count requests per version for 30 days; anything above noise needs a decision.</li><li><strong>Subdomain pointing at a retired service</strong> — dNS record outlived the project. Check: enumerate the zone, then ask per-name who owns it now.</li><li><strong>Staging host with production data</strong> — copy was made for a test, never re-approved. Check: query without auth, compare a sample row against production.</li></ul>
+<h2>What to measure instead of coverage</h2>
+<p>"Coverage" is the metric that makes dashboards look calm and changes nothing. Two numbers are more useful.</p>
+<p>The first is the age of the oldest unowned asset. Not how many unowned assets you have — how long the oldest one has been sitting there. A number that only goes up is a signal that the review loop is dead, regardless of how many scans ran.</p>
+<p>The second is the median time between an endpoint becoming reachable and appearing in the inventory. If that number is measured in weeks, your patching speed on paper means nothing, because you are patching a list that is already wrong. This is also where automated testing earns its place: a scanner that re-enumerates the surface on every deploy is doing inventory work, not just vulnerability work. HackBox runs the same enumeration pass before it starts testing, which is why its reports include endpoints that were never in scope — the 20 target classes it covers include the ones you forgot you shipped.</p>
+<h2>FAQ</h2>
+<p><strong>Is attack surface management the same as vulnerability scanning?</strong></p>
+<p>No. Scanning asks "is this asset vulnerable". Attack surface management asks "is this asset on the list at all". The second question has to be answered first, because a scanner can only test what it is pointed at.</p>
+<p><strong>How often should the inventory be rebuilt?</strong></p>
+<p>Match your deploy cadence, not your audit calendar. If you ship daily, a quarterly inventory is a historical document. Weekly diffs against the running route table and the DNS zone catch most drift without a dedicated team.</p>
+<p><strong>We already have a WAF. Does that close the gap?</strong></p>
+<p>Only for traffic that passes through it. A WAF protects what it sees; a shadow endpoint that bypasses the gateway is invisible to it in both directions — no protection, and no log line to tell you it exists.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications and APIs, and this article reflects what we see in the enumeration stage of those engagements. Product details are at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+</article>
+<footer>Written by the team behind <a href="https://www.hackbox.ai">hackbox.ai</a> &middot; automated penetration testing at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a></footer>
+</body>
+</html>
