@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quản lý bề mặt tấn công: những lối vào bị bỏ sót trong danh sách tài sản</title>
+<meta name="description" content="Danh sách là ảnh chụp, bề mặt tấn công là dòng chảy. Shadow API, DNS bị bỏ quên, môi trường staging còn dữ liệu thật, và hai con số nên đo thay cho tỷ lệ bao phủ.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.85rem;line-height:1.3;margin:0 0 1.5rem}
+h2{font-size:1.22rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%;margin:1.2rem 0}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left;vertical-align:top}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+nav{font-size:.9rem;margin-bottom:2rem}
+</style>
+</head>
+<body>
+<nav><a href="./index.html">&larr; All notes</a></nav>
+<article>
+<h1>Quản lý bề mặt tấn công: những lối vào bị bỏ sót trong danh sách tài sản</h1>
+<p>Log của gateway và bảng tính tiền không khớp nhau. Gateway nói một dịch vụ có 41 endpoint. Bảng tính tiền có 44 dòng, trong đó ba dòng gọi vào một host API mà không ticket, không runbook, không sơ đồ kiến trúc nào nhắc đến. Không ai làm hỏng thứ gì. Hai quý trước, một nhóm làm endpoint nội bộ cho tích hợp đối tác, nối thẳng vào dịch vụ sau gateway rồi bỏ đó. Gateway không bao giờ biết, nên bản kiểm kê cũng vậy.</p>
+<p>Khoảng trống này là trạng thái bình thường của phần lớn hệ thống, không phải ngoại lệ. Attack surface management hay bị coi là bài toán kiểm kê: đếm tài sản, cho điểm, giao danh sách cho ai đó. Phần đếm là nửa dễ. Nửa khó là danh sách đó có chu kỳ bán rã tính bằng sprint, và những thứ tự chen vào danh sách đúng là những thứ không ai viết ticket.</p>
+<h2>Bản kiểm kê là ảnh chụp, bề mặt là dòng chảy</h2>
+<p>Mọi bản kiểm kê trả lời câu hỏi "ngày chạy scan chúng ta có gì". Không ai sở hữu một endpoint chỉ vì nó nằm trong CMDB. Endpoint tồn tại vì một lần deploy tạo ra route, một feature flag được bật, một đối tác cần webhook, hoặc một nhà thầu buộc cổng debug vào 0.0.0.0.</p>
+<p>Hệ quả thực tế: lấy bản kiểm kê quý này trừ quý trước chỉ cho bạn biết trên giấy cái gì đã đổi. Nó không nói gì về những gì đã đổi trong pipeline deploy. Hai danh sách tách ra đúng theo nhịp release của bạn, và sự tách ra đó im lặng theo thiết kế: thứ không được đăng ký thì cũng không được giám sát, nên khi nó bắt đầu hành xử lạ thì không có cảnh báo nào.</p>
+<p>Một cách làm hiệu quả là dùng bản kiểm kê như một diff, không phải như tài liệu. Kéo bảng route từ dịch vụ đang chạy, kéo cấu hình ingress từ gateway, kéo zone từ DNS, rồi mỗi tuần đối chiếu cả ba. Thứ xuất hiện ở một danh sách mà không có ở hai danh sách kia là tập đáng quan tâm, và thường đủ ngắn để xem bằng tay.</p>
+<h2>Shadow API: những thứ không đi qua gateway</h2>
+<p>Shadow API là endpoint truy cập được từ internet mà gateway, WAF hay danh mục API không biết là có tồn tại. Ba đường sinh ra phần lớn trong số đó.</p>
+<p>Thứ nhất là lời gọi nội bộ bị thăng cấp. Một endpoint worker phục vụ job batch thì ổn khi nằm sau load balancer nội bộ. Rồi trong một sự cố, có người gắn nó vào listener công khai, và nó ở đó luôn vì checklist sau sự cố không có mục "gỡ ra".</p>
+<p>Thứ hai là bề mặt do framework sinh ra. Framework web hiện đại mang theo những route không ai khai báo: health check, exporter metrics, console debug, GraphQL introspection, trang quản trị của template khởi tạo. Chúng truy cập được ngay khi app lên, và hiếm khi có trong đặc tả API vì không có người viết chúng.</p>
+<p>Thứ ba là các phiên bản chồng chất. /v1 có ngày ngừng công bố, /v2 ra mắt, nhưng /v1 vẫn chạy vì hai đối tác chưa chuyển xong. Nửa năm sau /v1 không có người phụ trách, không có test, và chạy middleware xác thực cũ nhất trong codebase.</p>
+<h2>DNS treo và subdomain không có chủ</h2>
+<p>DNS sống lâu hơn dự án đã tạo ra nó. Một CNAME trỏ tới trang marketing đã ngừng vẫn phân giải, chỉ có điều giờ nó trỏ tới trang mà nhà cung cấp hosting đỗ lại. Một subdomain giao cho CMS của agency vẫn do CMS đó quản lý sau khi hợp đồng kết thúc.</p>
+<p>Việc này thuộc attack surface management chứ không phải một ticket vệ sinh DNS, vì quy mô: file zone là danh sách tên lớn nhất mà tổ chức bạn công khai nhận sở hữu, và thường là danh sách ít được rà nhất. Liệt kê thì rẻ. Quyết định trong 400 cái tên đó cái nào còn chủ mới là việc thật, và nó cần câu trả lời cho từng tên, không phải một quy định.</p>
+<h2>Môi trường test còn giữ dữ liệu production</h2>
+<p>Trong các buổi review sự cố, câu trả lời phổ biến nhất cho "họ vào bằng đường nào" là môi trường staging. Nó được dựng lên với một bản sao database production vì test cần dữ liệu thật, nó nằm trên subdomain không có xác thực vì nhóm ngại đăng nhập, và nó bị search engine đánh index vì không ai nói là đừng.</p>
+<p>Trong các dự án chúng tôi làm, rò rỉ từ staging xuất hiện thường xuyên hơn bất kỳ lỗi injection nào, nên đáng để kiểm tra trực tiếp. Với mỗi host phi production bạn sở hữu, hỏi hai câu. Nó có trả lời khi không có thông tin xác thực không? Một truy vấn vào nó có trả về dòng thật sự tồn tại trong production không? Cả hai đều đúng thì bạn có một vụ lộ dữ liệu production mang nhãn staging.</p>
+<table><thead><tr><th>Kiểu lối vào</th><th>Vì sao kiểm kê bỏ sót</th><th>Việc kiểm tra được ngay tuần này</th></tr></thead><tbody><tr><td>Endpoint sau gateway, không có tài liệu</td><td>Không ticket, không có trong spec, cấu hình gateway không cập nhật</td><td>Đối chiếu bảng route đang chạy với danh sách route của gateway</td></tr><tr><td>Route do framework sinh (health, metrics, debug)</td><td>Không ai khai báo nên không ai đăng ký</td><td>Gọi các đường dẫn quen thuộc trên từng host công khai, ghi mã trạng thái</td></tr><tr><td>Phiên bản API đã ngừng nhưng còn nhận traffic</td><td>Người phụ trách nghỉ, ngày ngừng đã qua, không ai dọn</td><td>Đếm request theo phiên bản trong 30 ngày; cái gì trên mức nhiễu thì phải quyết</td></tr><tr><td>Subdomain trỏ tới dịch vụ đã ngừng</td><td>Bản ghi DNS sống lâu hơn dự án</td><td>Liệt kê zone, rồi hỏi từng tên xem giờ ai sở hữu</td></tr><tr><td>Host staging còn dữ liệu production</td><td>Bản sao tạo để test, chưa được duyệt lại</td><td>Truy vấn không xác thực, so một dòng mẫu với production</td></tr></tbody></table>
+<h2>Đo cái gì thay cho coverage</h2>
+<p>"Coverage" là chỉ số làm dashboard trông yên ổn và không thay đổi gì. Hai con số hữu ích hơn.</p>
+<p>Thứ nhất là tuổi của tài sản không chủ lâu năm nhất. Không phải bạn có bao nhiêu tài sản không chủ, mà cái cũ nhất đã nằm đó bao lâu. Con số chỉ tăng lên là dấu hiệu vòng rà soát đã chết, bất kể đã chạy bao nhiêu lần scan.</p>
+<p>Thứ hai là trung vị thời gian từ lúc một endpoint trở nên truy cập được đến lúc nó xuất hiện trong bản kiểm kê. Nếu con số này tính bằng tuần thì tốc độ vá trên giấy không có nghĩa gì, vì bạn đang vá một danh sách vốn đã sai. Đây cũng là chỗ kiểm thử tự động có giá trị: một scanner liệt kê lại bề mặt sau mỗi lần deploy đang làm việc kiểm kê, không chỉ việc tìm lỗ hổng. HackBox chạy đúng lượt liệt kê đó trước khi bắt đầu test, nên báo cáo của nó có những endpoint chưa từng nằm trong phạm vi đặt hàng — 20 nhóm mục tiêu mà nó phủ gồm cả những thứ bạn quên là mình đã ship.</p>
+<h2>FAQ</h2>
+<p><strong>Attack surface management có phải là quét lỗ hổng không?</strong> Không. Quét hỏi "tài sản này có lỗ hổng không". Attack surface management hỏi "tài sản này có nằm trong danh sách không". Câu thứ hai phải trả lời trước, vì scanner chỉ kiểm tra được thứ bạn chỉ vào.</p>
+<p><strong>Bao lâu nên dựng lại bản kiểm kê?</strong> Theo nhịp deploy, không theo lịch audit. Ship hằng ngày mà kiểm kê theo quý thì bản đó là tài liệu lịch sử. Đối chiếu hằng tuần bảng route đang chạy và zone DNS bắt được phần lớn sai lệch, không cần đội riêng.</p>
+<p><strong>Đã có WAF rồi, khoảng trống này còn không?</strong> Chỉ với traffic đi qua nó. WAF bảo vệ thứ nó nhìn thấy; một endpoint shadow đi vòng qua gateway thì vô hình theo cả hai chiều — không có bảo vệ, và không có một dòng log nào cho bạn biết nó tồn tại.</p>
+<h2>Công bố</h2>
+<p>HackBox xây dựng công cụ kiểm thử xâm nhập tự động cho ứng dụng web và API, và bài này tổng hợp những gì chúng tôi thấy lặp lại ở bước liệt kê của các dự án đó. Thông tin sản phẩm ở <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+</article>
+<footer>Written by the team behind <a href="https://www.hackbox.ai">hackbox.ai</a> &middot; automated penetration testing at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a></footer>
+</body>
+</html>
