@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Támadásfelület-kezelés: amit az eszközleltár kihagyott</title>
+<meta name="description" content="A leltár pillanatkép, a támadásfelület folyam. Árnyék API-k, elhagyott DNS-bejegyzések, éles adatot tartó tesztkörnyezetek, és a lefedettség helyett mérhető két szám.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.85rem;line-height:1.3;margin:0 0 1.5rem}
+h2{font-size:1.22rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%;margin:1.2rem 0}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left;vertical-align:top}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+nav{font-size:.9rem;margin-bottom:2rem}
+</style>
+</head>
+<body>
+<nav><a href="./index.html">&larr; All notes</a></nav>
+<article>
+<h1>Támadásfelület-kezelés: amit az eszközleltár kihagyott</h1>
+<p>A gateway naplója és a számlázási tábla nem értett egyet. A gateway szerint egy szolgáltatásnak 41 végpontja volt. A számlázási táblában 44 sor szerepelt, és ebből három olyan API-hostot hívott, amelyről sem jegy, sem üzemeltetési leírás, sem architektúra-rajz nem esett szó. Senki nem rontott el semmit. Két negyedévvel korábban egy csapat belső végpontot épített egy partnerintegrációhoz, egyenesen a gateway mögötti szolgáltatáshoz kötötte, majd továbblépett. A gateway soha nem szerzett róla tudomást, így a leltár sem.</p>
+<p>Ez a rés nem kivétel, hanem a legtöbb környezet alapállapota. Az attack surface managementet gyakran leltározási problémaként kezelik: megszámolni a vagyont, pontozni, aztán átadni a listát valakinek. A számolás a könnyebbik fele. A nehezebbik az, hogy a lista felezési ideje sprintekben mérhető, és pont azok kerülnek fel rá bejelentés nélkül, akikre senki nem írt jegyet.</p>
+<h2>A leltár pillanatkép, a felület folyam</h2>
+<p>Minden vagyonleltár arra a kérdésre válaszol, hogy „min volt a scan napján”. Senki nem azért birtokol egy végpontot, mert az szerepel a CMDB-ben. A végpontok azért léteznek, mert egy deploy létrehozott egy route-ot, bekapcsolt egy feature flaget, egy partner webhookot kért, vagy egy alvállalkozó a debug portot 0.0.0.0-ra kötötte.</p>
+<p>A gyakorlati következmény: ha kivonod az előző negyedévi leltárt a mostaniból, csak azt tudod meg, mi változott papíron. Azt nem, mi változott a deploy pipeline-ban. A két lista a kiadási ritmusod tempójában csúszik szét, és a csúszás tervezésen kívül csendes: amit nem regisztráltak, azt nem is monitorozzák, így nem generál riasztást akkor sem, amikor elkezd furcsán viselkedni.</p>
+<p>Egy működő fegyelem, ha a leltárt nem dokumentumnak, hanem diffnek használod. Húzd le a futó szolgáltatásból a route-táblát, a gateway-ből az ingress konfigurációt, a DNS-ből a zónát, és hetente vesd össze mind a hármat. Ami az egyikben benne van, a másikban nem, az az érdekes halmaz, és általában elég rövid ahhoz, hogy kézzel átnézd.</p>
+<h2>Árnyék-API-k: amelyek el sem érik a gateway-t</h2>
+<p>Árnyék-API minden olyan végpont, amely az internetről elérhető, de a gateway, a WAF vagy az API-katalógus nem tud a létezéséről. Többségük három úton keletkezik.</p>
+<p>Az első a belső hívás előléptetése. Egy batch feladat worker-végpontja rendben van, amíg privát load balancer mögött ül. Aztán egy incidens alatt valaki a nyilvános listenerre köti, és ott is marad, mert az incidens utáni ellenőrzőlista nem tartalmazza a „leszedni” pontot.</p>
+<p>A második a keretrendszer saját felülete. A mai webes keretrendszerek olyan route-okat szállítanak, amelyeket senki nem deklarált: health check, metrikaexportőr, debug konzol, GraphQL introspection, a starter sablon admin felülete. Abban a pillanatban elérhetők, amikor az alkalmazás, és ritkán szerepelnek az API-specifikációban, mert ember nem írta őket.</p>
+<p>A harmadik a verziók felhalmozódása. A /v1 kap egy meghirdetett leállítási dátumot, a /v2 elindul, a /v1 mégis fut, mert két partner nem migrált át. Fél évvel később a /v1-nek nincs gazdája, nincs tesztje, és a kódbázis legrégebbi auth middleware-e fut rajta.</p>
+<h2>Gazdátlan DNS és senkihez nem tartozó aldomainek</h2>
+<p>A DNS túlél minden projektet, amely létrehozta. Egy már leszerelt marketingoldalra mutató CNAME még feloldódik, csak most a tárhelyszolgáltató parkolt oldalára mutat. Egy ügynökségi CMS-re delegált aldomain a szerződés lejárta után is azé a CMS-é marad.</p>
+<p>Azért tartozik ez az attack surface managementhez, és nem egy DNS-higiéniai ticketbe, mert a lépték számít: a zónafájl a legnagyobb névlista, amelyet a szervezet nyilvánosan magáénak vall, és általában ez a legkevésbé átnézett. Felsorolni olcsó. Eldönteni, hogy a 400 névből melyiknek van még gazdája, az a valódi munka, és ehhez névre szóló válasz kell, nem egy szabályzat.</p>
+<h2>Tesztkörnyezetek, amelyekben éles adat maradt</h2>
+<p>A legtöbb utólagos elemzésben a „hogyan jutottak be” kérdésre a staging a válasz. Azért állították fel, mert a tesztnek életszerű adat kellett, ezért betöltöttek egy másolatot az éles adatbázisból. Azért nincs rajta hitelesítés, mert a csapat megunta a bejelentkezést. És azért indexelte a kereső, mert senki nem mondta, hogy ne tegye.</p>
+<p>A saját projektjeinkben a staging szivárgás gyakrabban előkerül, mint bármelyik injection hiba, ezért érdemes közvetlenül keresni. Minden nem éles hostra, amely a tiéd, két kérdést teszel fel. Válaszol hitelesítés nélkül? Egy lekérdezés olyan sorokat ad vissza, amelyek az élesben is léteznek? Ha mindkettő igen, akkor van egy éles adatkitettséged, staging címkével.</p>
+<table><thead><tr><th>Belépési típus</th><th>Miért marad ki a leltárból</th><th>Mire jó ez a hét</th></tr></thead><tbody><tr><td>Gateway mögötti, dokumentálatlan végpont</td><td>Nincs jegy, nincs specifikáció, a gateway konfig nem frissült</td><td>Vesd össze a futó route-táblát a gateway route-listájával</td></tr><tr><td>Keretrendszer által szállított route-ok (health, metrika, debug)</td><td>Senki nem deklarálta, így senki nem regisztrálta</td><td>Kérdezd le a szokásos útvonalakat minden nyilvános hoston, jegyezd a státuszkódot</td></tr><tr><td>Leállított, de még forgalmat kiszolgáló API-verzió</td><td>A gazda elment, a dátum elmúlt, senki nem szerelte le</td><td>Számold a kéréseket verziónként 30 napra; ami a zaj fölött van, arról dönteni kell</td></tr><tr><td>Leszerelt szolgáltatásra mutató aldomain</td><td>A DNS-rekord túlélte a projektet</td><td>Sorold fel a zónát, majd névre szólóan keresd a mostani gazdát</td></tr><tr><td>Éles adatot tartalmazó staging host</td><td>A másolat teszteléshez készült, újra jóváhagyás nélkül</td><td>Kérdezz hitelesítés nélkül, hasonlíts egy mintasort az éleshez</td></tr></tbody></table>
+<h2>Mit mérj a lefedettség helyett</h2>
+<p>A „lefedettség” az a mutató, amelytől a dashboard nyugodtnak látszik, és amely semmit nem változtat meg. Két szám hasznosabb.</p>
+<p>Az első a legrégebbi gazdátlan eszköz életkora. Nem az, hogy hány gazdátlan eszközöd van, hanem hogy a legrégebbi mióta ott ül. Egy szám, amely csak felfelé megy, azt jelzi, hogy az átvizsgálási hurok halott, függetlenül attól, hány scan futott.</p>
+<p>A második az az idő, ami egy végpont elérhetővé válása és a leltárban való megjelenése között eltelik, mediánban. Ha ez hetekben mérhető, a papíron mutatott patch-elési sebesség semmit nem ér, mert egy már hibás listára raksz foltokat. Itt nyeri el helyét az automatizált tesztelés is: az a scanner, amely minden deploy-nál újra felsorolja a felületet, leltároz is, nem csak sebezhetőséget keres. A HackBox a tesztelés előtt ugyanezt a felsorolást futtatja le, ezért a jelentéseiben megjelennek olyan végpontok, amelyek soha nem voltak a megbízás hatókörében – a lefedett 20 célkategóriában azok is benne vannak, amelyekről elfelejtetted, hogy kiszállítottad őket.</p>
+<h2>GYIK</h2>
+<p><strong>Ugyanaz az attack surface management, mint a sebezhetőségi scan?</strong> Nem. A scan azt kérdezi, hogy „sebezhető-e ez az eszköz”. Az attack surface management azt, hogy „szerepel-e egyáltalán a listán”. A második kérdésre kell előbb válaszolni, mert a scanner csak azt tudja tesztelni, amire ráirányítják.</p>
+<p><strong>Milyen gyakran kell újraépíteni a leltárt?</strong> A deploy ritmusodhoz igazodj, ne az auditnaptárhoz. Ha naponta szállítasz, a negyedéves leltár történelmi dokumentum. A futó route-tábla és a DNS-zóna heti összevetése a legtöbb elcsúszást elkapja, dedikált csapat nélkül.</p>
+<p><strong>Van már WAF-unk. Bezárja ez a rést?</strong> Csak arra a forgalomra, amely átmegy rajta. A WAF azt védi, amit lát. A gateway-t megkerülő árnyék-végpont mindkét irányban láthatatlan: nincs védelem, és nincs egy sor log sem, amely elárulná, hogy létezik.</p>
+<h2>Közzététel</h2>
+<p>A HackBox webes alkalmazásokhoz és API-khoz készít automatizált penetrációs tesztelést, és ez a cikk azt összegzi, amit ezeknek a projekteknek a felsorolási szakaszában rendszeresen látunk. A termék részletei a <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> oldalon.</p>
+</article>
+<footer>Written by the team behind <a href="https://www.hackbox.ai">hackbox.ai</a> &middot; automated penetration testing at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a></footer>
+</body>
+</html>
