@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multi-Tenant Authorization: How the Tenant ID Leaks</title>
+<meta name="description" content="Tenant isolation is not a switch. The tenant ID sits in the URL, the token, or the database row, and each position fails differently.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%;margin:1.2rem 0}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left;vertical-align:top}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+p.q{font-weight:600;margin-top:1.4rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+nav{font-size:.9rem;margin-bottom:2rem}
+</style>
+</head>
+<body>
+<nav><a href="./index.html">&larr; All notes</a></nav>
+<article>
+<h1>Multi-Tenant Authorization: How the Tenant ID Leaks</h1>
+<p>Two customers share a database. One of them exports an invoice that belongs to the other. Nobody shipped a broken build that morning. The multi-tenant authorization filter had been in place for a year and was still running on every request.</p>
+<p>The tenant ID had simply moved. It started in the session, a refactor put it in the URL, and a later change made the database the source of truth. Each step was reasonable on its own. The filter followed two of the three moves.</p>
+<h2>The tenant ID is a position, not a field</h2>
+<p>Most teams treat multi-tenant authorization as a boolean: either the query filters by tenant or it does not. That framing hides the harder question, which is where the tenant ID enters the request and who is allowed to write it.</p>
+<p>The same identifier can arrive in three places, and the code path that reads it is rarely the same one that validates it. Position determines failure mode. A tenant ID in the URL fails by substitution. In a token, it fails by ageing. In a row, it fails by inheritance.</p>
+<p>None of the three is safer in general. What matters is whether the code has one explicit rule for which copy wins.</p>
+<h2>In the URL: the segment that only routes</h2>
+<p>A path like `/api/tenants/{tenant}/invoices/{id}` looks like it enforces tenancy. In a lot of codebases the first segment does two smaller jobs: it picks the schema or shard, and it feeds an audit log. The actual filter comes from somewhere else.</p>
+<p>Two failures show up again and again.</p>
+<p>The first is a silent override. The controller reads `tenant` from the path, builds a query, and the service layer then applies the tenant from the token on top. Or the reverse: the path value is applied last and wins. Whichever line runs later decides which customer's data comes back, and nobody wrote that decision down.</p>
+<p>The second is a check that asks the wrong question. The code verifies that the caller belongs to <em>some</em> tenant, then queries the invoice by its primary key without a tenant condition. Knowing another customer's invoice ID is then enough. The URL segment was decoration, and the privacy of the record depended on an integer being hard to guess.</p>
+<h2>In the token: the claim that outlives the membership</h2>
+<p>Putting the tenant in a signed token feels stronger than the URL, and against substitution it is. The weakness moves to time.</p>
+<p>A token issued at nine in the morning carries the tenant the user belonged to at nine. If that user is removed from the organisation at noon, nothing in the signature changes. Services that verify the signature and read the claim will keep serving the old tenant until the token expires. An hour-long token gives an hour of access to a workspace the person no longer belongs to; a day-long token gives a day.</p>
+<p>Refresh makes it worse rather than better. Plenty of implementations re-sign the existing claims to extend the session, which carries the stale tenant forward indefinitely. A refresh that re-reads membership closes the gap. A refresh that copies claims does not.</p>
+<p>A third variant is less obvious. In service-to-service calls the tenant context often travels in a header, and the receiving service trusts it because the caller is internal. Any upstream that can set that header can speak for any tenant, including the queue worker that replays a job written before the migration.</p>
+<h2>In the row: the policy that depends on session state</h2>
+<p>The database layer looks like the last line of defence, and row-level security does real work. It also depends on state that outlives the request.</p>
+<p>A common pattern sets a session variable before each query, `app.tenant_id` among them, and lets the policy read it. With connection pooling, the connection goes back to the pool without that variable being cleared. The next request picks up the same connection and inherits the previous tenant's value until something overwrites it. Under load this is not a rare race; it is the normal path whenever a code path forgets the reset.</p>
+<p>Caching has the same shape. A key like `invoice:48213` is global unless the tenant is part of it. Two tenants with the same numeric ID for different records do not even need to collide. The first read populates the cache and the second tenant gets served from it.</p>
+<p>Reporting and export are the third leak. Application queries usually inherit the tenant filter from the framework's default scope. Handwritten report SQL does not. Neither does the admin console built later by a different team, or the CSV export bolted on for a customer request. These paths are often the ones nobody tests, because they do not look like the API.</p>
+<table><thead><tr><th>Where the tenant ID lives</th><th>How it fails</th><th>The request that exposes it</th><th>What proves isolation holds</th></tr></thead><tbody><tr><td>URL path</td><td>Substitution, or a later override by the token</td><td>Caller A's token with tenant B in the path and A's own record ID</td><td>The response for B's tenant and B's record is a denial, not a different record</td></tr><tr><td>Token claim</td><td>Ageing after membership changes; stale claim carried by refresh</td><td>Token issued before removal, used after removal</td><td>Access ends when membership ends, not when the token expires</td></tr><tr><td>Database row</td><td>Session state inherited through a pooled connection; cache key without tenant</td><td>Two tenants alternating on the same pool under load</td><td>No response ever contains a row whose tenant differs from the caller's</td></tr></tbody></table>
+<h2>Two tenant IDs in one request, and no rule about which wins</h2>
+<p>The interesting test is not either/or. Both at once.</p>
+<p>Send a request where the path says tenant B and the token says tenant A. A system with an explicit rule returns one predictable answer: either a denial, or A's data, or B's data, consistently on every endpoint. A system without one returns a mix depending on which middleware ran last, which framework hook bound the route model, and whether the query was built before or after the claim was applied.</p>
+<p>That inconsistency is the finding, even when no single response looks broken. It means the isolation property is emergent rather than designed, and the next refactor can flip it without anyone noticing.</p>
+<h2>Testing it with two accounts and one crossed request</h2>
+<p>You need two accounts in two tenants, and a way to read a record ID from each. No scanner configuration, no payload library.</p>
+<p>Start with the direct case: A's session, B's record ID. Record the status code. Then the same call with B's tenant in the path, A's record ID. Then B's tenant in the path and B's record ID, but A's token. Then move the tenant into the body of a create or update and repeat.</p>
+<p>Three results matter and they mean different things. A 403 says the record exists and the policy refused it. A 404 says either the record does not exist or the policy is masking it. A 200 with B's data is the actual breach. The easiest mistake is to accept 404 as a pass without checking whether the same record is readable through the export, the search endpoint, or the report builder, the routes that do not share the API's filter.</p>
+<p>Run the same set again after a role change: give A access to a second tenant, switch the active tenant, and check whether the old session still answers for the first one. Then remove the membership and use the token that was issued before the removal. Both of those catch failures that a static two-account test misses.</p>
+<p>This kind of testing is repetitive and easy to get wrong by hand, which is the argument for running it continuously rather than once a quarter. The platform covers 20 classes of target and the full chain from discovery through verification to a reproducible proof, and the mechanics are documented on <a href="https://www.hackbox.ai/">HackBox</a>.</p>
+<p>Pricing follows the same split as the testing. Per result: $500 critical, $300 high, $200 medium, low and informational free. Per target: $10 per IP for a single test, $30 monthly. A first test is $9.9.</p>
+<h2>FAQ</h2>
+<p class="q"><strong>We use row-level security. Do we still need to test this?</strong></p>
+<p>Yes, because row-level security only covers queries that reach the database through the policy. It does not cover a stale session variable on a pooled connection, a cache key that omits the tenant, or a service that connects with a role allowed to bypass the policy. It also cannot tell you whether the application picked the right tenant in the first place.</p>
+<p class="q"><strong>Why is a 404 more interesting than a 403 here?</strong></p>
+<p>A 403 is an honest answer: the record exists and the policy blocked it. A 404 can be an honest answer or a disguise. If the same record is readable through export, search, or reporting, the 404 on the API was masking, and the isolation is weaker than the status code suggests.</p>
+<p class="q"><strong>How many accounts does a meaningful test need?</strong></p>
+<p>Two is enough to start and not enough to finish. Two accounts in different tenants catch substitution. Catching the token and session problems needs a user who belongs to two tenants, so you can switch the active tenant and see what the previous session still returns.</p>
+<p><em>HACKBOX PTE. LTD. (Singapore) provides an automated penetration testing platform for authorised security testing, including an online automated penetration testing platform, an automated penetration testing system, an AI red team system, and intelligent breach and attack simulation. Customers must own, or hold written permission for, every target they submit. Billing is per result or per target subscription. https://www.hackbox.ai · partners@hackbox.ai</em></p>
+</article>
+<footer>Written by the team behind <a href="https://www.hackbox.ai">hackbox.ai</a> &middot; automated penetration testing at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a></footer>
+</body>
+</html>
