@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI agent permissions: what the agent actually inherited</title>
+<meta name="description" content="Agents rarely get over-permissioned on purpose. They inherit credentials built for something else, and the gap only shows when the task runs.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article>
+<h1>AI agent permissions: what the agent actually inherited</h1>
+<p>An agent was written to reconcile invoices against the purchase-order system at six every morning. It needed a token, so it got one — the same service token the cron script before it had used. Fourteen months later that token could read payroll, write to the billing ledger, and push to three repositories. No single change granted those. They arrived one integration at a time, and the agent's instructions never changed by a line.</p>
+<p>Most reviews of AI agent permissions start at the prompt and stop at the tool list. Neither is where the access lives. Access lives in whatever credential the agent presents to the next hop, and in what that credential could already do before anyone thought to ask.</p>
+<h2>The token outlives the task</h2>
+<p>Diff two things on any agent in production: the scopes on the credential it authenticates with, and the operations its task description actually needs. The second is normally a small subset of the first. The first was set by someone solving a different problem, often a year earlier, often under time pressure.</p>
+<p>A team wants an agent that reads open tickets and summarises them. The shortest path is to hand it a developer's personal access token, because that token already has repo read, and the developer already had it in an environment variable. The agent now has repo write too. Nobody decided that. It came bundled.</p>
+<p>The pattern repeats across stacks. An AWS role created for a batch job accumulates actions because each new job appended to the policy rather than replacing it. An OAuth client registered for a dashboard keeps every scope it was ever granted, because revoking one breaks something and nobody wants to be the person who found out which. A long-lived API key has no owner field, so when the integration is retired the key is not.</p>
+<p>Three shapes account for most of the drift.</p>
+<p><strong>Borrowed identity.</strong> The agent runs as a person. It uses a human's token, a human's SSH key, a human's session cookie exported from a browser. Everything that person can do, the agent can do, at machine speed, including at three in the morning when nobody is reading the audit log. When the person changes teams, the agent keeps the old role.</p>
+<p><strong>Tool chains.</strong> Each tool is reasonable alone. One reads records, one sends email, one calls an external URL. Individually they are read, notify, fetch. Chained, they are exfiltration: read the record, put it in the body, send it to an address the requester controls. Permission reviews examine tools one by one and never see the composition, because the composition lives in the model's plan rather than in the code.</p>
+<p><strong>Credentials with no expiry.</strong> Static keys stay the default because rotation needs a deploy and a deploy needs a change window. An agent holding a key issued two years ago holds every permission that key has accumulated since, and no event forces a review.</p>
+<h2>The confused deputy never left</h2>
+<p>The confused deputy problem was described in 1988: a program with authority is asked to act for someone without it, and does, because it cannot tell the two apart. Agents are a new host for an old bug.</p>
+<p>An agent holds a credential that a chat participant does not. It receives instructions in natural language, and nothing in the instruction carries proof of what the requester may do. The agent becomes the escalation path — not by being exploited in the traditional sense, but by being helpful to someone it should have ignored. Prompt-level defences do not change this. A model that refuses today may comply tomorrow after a rephrase, because refusal is a sampled output, not an authorisation check. The check has to run where the action is executed, against the identity of whoever asked.</p>
+<table border='1' cellpadding='6'><tr><th>What the task needs</th><th>What the credential allows</th><th>Where the excess comes from</th></tr><tr><td>Read open tickets</td><td>Write to every repo the team owns</td><td>Personal token copied from a developer's shell</td></tr><tr><td>Summarise one customer record</td><td>Read every record in the tenant</td><td>Service account scoped to the tenant, not the row</td></tr><tr><td>Post a status update</td><td>Call any endpoint the integration can reach</td><td>Scope granted once for a demo, never narrowed</td></tr><tr><td>Fetch a build artefact</td><td>Read the whole object bucket</td><td>Bucket policy written before prefixes existed</td></tr><tr><td>Run a nightly report</td><td>Assume a role that can also deploy</td><td>Role reused from the CI pipeline</td></tr></table>
+<p>Read that table as a diff, not as a policy. The left column is what the task description says. The right column is what would appear in a log if the agent went wrong. The distance between them is the exposure, and it is almost never zero.</p>
+<h2>Log the chain, then run it</h2>
+<p>Most audit trails record who authenticated. When the agent authenticates as a service principal, every action collapses onto one identity string. You can see that <code>svc-agent-01</code> wrote 400 rows at 03:12. You cannot see which task, which trigger, which user request, or which tool call produced it.</p>
+<p>The fix is to log the chain rather than the endpoint: requesting user, job id, tool invoked, credential used, target resource. Without the chain, an incident review cannot answer the only question that matters — did the agent act outside its task, and on whose instruction. That same chain is what makes testing possible, because a test that cannot observe the sequence can only guess at what happened.</p>
+<p>Static review finds code paths. The failure here is not a code path; it is a combination that exists only while the task runs. Whether an agent can reach payroll from an invoice task depends on the token it holds, the tools it can call, the network it sits in, and the plan the model generates that day.</p>
+<p>So answering it means running the task against a real environment with a real credential and watching where requests land. HackBox does this by running the full attack chain instead of a fixed checklist, which is why its reports describe sequences — read, escalate, act — rather than a list of findings with severities attached. The 20 target classes it covers include agent endpoints and the internal services behind them; the published 5% false positive rate is measured on findings a human had to confirm before they counted. Current pricing runs at <a href="https://www.hackbox.ai/">hackbox.ai</a>, and the product itself is at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<p>Before the next agent ships, four checks, none of them requiring a new tool. Enumerate every credential the agent can present, not just the one in its config — including the ones baked into its container, the ones in the environment of any tool it calls, and the ones it can pull from a metadata endpoint. For each, write down the operations the task needs and compare; anything in the credential and not in the list is a removal candidate, and the removal is the test. Give every credential an owner and an expiry, because a key with neither outlives the project, the team, and the reason it was created. Then run the task with a credential scoped to a single record: what breaks is the true scope of the task, and what does not break was never needed.</p>
+<h2>FAQ</h2>
+<p><strong>Doesn't least privilege solve this?</strong></p>
+<p>Partly. Scoping a token to the current task is correct and it is also temporary, because the task description changes and the credential does not. Least privilege needs a review trigger, and for agents that trigger is a task change rather than a hire or a role move. Without it you get least privilege once and drift afterwards.</p>
+<p><strong>Can the model not be instructed to refuse?</strong></p>
+<p>Instructions shape behaviour; they do not enforce it. A refusal is a sampled output from a distribution, and the same request phrased differently may sample differently. Enforcement has to sit in the layer that executes the call, where the requester's identity can be checked against the operation being attempted.</p>
+<p><strong>Is this different from a normal service account problem?</strong></p>
+<p>AI agent permissions borrow the mechanics and add speed and opacity. Agents act at machine speed, they compose tools in ways nobody wrote down, and they produce logs that attribute everything to one principal. A misconfigured service account sits idle until someone uses it. A misconfigured agent uses itself.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs, and the systems that automate them, and this article reflects what those engagements turn up. Product details are at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>. Testing described here was performed under written authorisation.</p>
+</article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+<li><a href="/security-notes/multi-tenant-authorization.html">Multi-tenant authorization: how the tenant ID leaks</a></li>
+<li><a href="/security-notes/attack-surface-management-ja.html">攻撃面管理 (JA)</a></li>
+<li><a href="/security-notes/attack-surface-management-ko.html">공격 표면 관리 (KO)</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
