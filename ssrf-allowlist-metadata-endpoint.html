@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SSRF: why the allowlist still reaches the metadata endpoint</title>
+<meta name="description" content="The host is on the allowlist, the scheme is https, and no string contains 127.0.0.1. The request still came back with instance credentials. SSRF is a parsing problem, not a payload problem.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article>
+<h1>SSRF: why the allowlist still reaches the metadata endpoint</h1>
+<p>An invoice tool added "import logo from URL". The validator kept a list of partner domains and checked that the submitted URL started with one of them. A customer pasted a link to a partner's help page. That page answered with a 302 to 169.254.169.254/latest/meta-data/iam/security-credentials/. The fetcher followed the redirect, pulled the role name, then the credentials, then rendered the response into the invoice preview image slot. The partner never saw the secret. The invoice owner did.</p>
+<p>Every check in that pipeline did what its author thought it did: the host was on the list, the scheme was https, no "127.0.0.1" appeared anywhere in the string. The request was approved. The destination was not.</p>
+<p>SSRF is not injection in the usual sense. The attacker does not break the parser, escape a query, or smuggle a payload past a WAF. They hand the server a value the server is willing to fetch, and the server fetches it from inside a network the attacker cannot reach.</p>
+<p>That inversion matters for detection. A WAF watching inbound traffic sees a normal URL. An egress firewall sees a connection from an application server to something it was allowed to reach — or nothing at all, if the request never left the VPC. The only thing wrong is the address the connection ended up at, and that address is determined after several transformations: string parsing, DNS resolution, redirect following, proxy configuration, and the HTTP client's own normalisation rules.</p>
+<p>Each of those steps is a place where a validation that ran earlier can stop matching the thing that actually gets connected to.</p>
+<h2>Five ways a validated URL lands somewhere else</h2>
+<p><strong>Userinfo.</strong> The URL standard allows credentials before an @ sign. <code>https://partner.example.com@169.254.169.254/</code> passes a "starts with https://partner.example.com" check and connects to 169.254.169.254. Many hand-written allowlists compare the raw string or split on "/" instead of using a real URL parser.</p>
+<p><strong>Alternate IP encodings.</strong> <code>http://2130706433/</code> is 127.0.0.1 as a decimal integer. <code>http://0x7f000001/</code> is the same address in hex. <code>http://127.1/</code> is shorthand. <code>http://[::ffff:127.0.0.1]/</code> is IPv4-mapped IPv6. A blocklist for the literal <code>127.0.0.1</code> catches none of them, and every one of them resolves.</p>
+<p><strong>Redirects.</strong> The validator checks the first URL; the HTTP client follows the second. Unless the allowlist is re-evaluated on every hop, a permitted host that issues a 302 to an internal address turns a passing check into an internal request. This is the most common real-world route, because it needs no parser trick at all.</p>
+<p><strong>DNS rebinding.</strong> The validator resolves the hostname once, gets a public address, and allows it. The fetcher resolves the same hostname again, a second later, and gets 127.0.0.1 because the attacker lowered the TTL to zero. Validation and use looked at two different answers to the same question.</p>
+<p><strong>Scheme and protocol handlers.</strong> <code>file://</code>, <code>gopher://</code>, <code>dict://</code>, <code>ftp://</code> — or an HTTP client that speaks one of them when given the URL. Some libraries will also connect to a Unix socket path. If the validator only inspects the host part of an http URL, these never reach it.</p>
+<table border='1' cellpadding='6'><tr><th>What the check inspects</th><th>What looks acceptable</th><th>What the client ends up doing</th></tr><tr><td>String prefix <code>https://partner.com</code></td><td><code>https://partner.com@169.254.169.254/</code></td><td>Connects to 169.254.169.254 with partner.com as userinfo</td></tr><tr><td>Host not in private-IP regex</td><td><code>http://2130706433/</code></td><td>Resolves to 127.0.0.1</td></tr><tr><td>Scheme is https</td><td><code>https://partner.com/redirect</code></td><td>Follows 302 to <code>http://10.0.0.5:8080/</code></td></tr><tr><td>Hostname resolves publicly at check time</td><td><code>http://evil.example/</code> with TTL 0</td><td>Second resolution returns 127.0.0.1</td></tr><tr><td>Only http/https URL shapes accepted</td><td><code>file:///etc/passwd</code> via a library that forwards the scheme</td><td>Reads a local file</td></tr></table>
+<h2>Where it hides in ordinary features</h2>
+<p>The endpoints that fetch are rarely labelled "fetch". Anything that takes a URL and does something with the response is a candidate: link previews in chat, avatar import, PDF and screenshot generation, webhook test buttons, RSS and feed readers, OpenAPI and Swagger importers, image proxies, "export to Google Sheets" integrations, SSO metadata fetch, and anything that calls a customer-supplied callback.</p>
+<p>The second cluster is parsers. An XML parser that resolves external entities is SSRF with a different content type. A YAML or template loader that can include a remote file is the same shape. A headless browser rendering a customer's HTML will fetch every subresource it references, which includes internal addresses the application itself cannot reach directly.</p>
+<p>The reason this keeps coming back is that the feature is legitimate and the boundary is implicit. "Fetch this URL" does not come with a sentence saying which networks the fetcher is allowed to talk to. That sentence has to be written by whoever operates the network, and it has to be enforced at the point of connection, not at the point of input.</p>
+<p>Many cloud providers now default to token-based metadata access (IMDSv2), which blocks the simplest credential-theft path. It does not block reaching internal admin panels, databases on loopback, or other tenants' services in the same network. The metadata endpoint is the loudest target, not the only one.</p>
+<h2>A test that finds it has to follow the request</h2>
+<p>Checking a URL by hand against a list of payloads misses the point, because the payload is not a string, it is a path through the application. A test has to submit a URL that points at a listener the tester controls, confirm the server makes the outbound connection, then repeat with destinations a naive filter would reject and see whether the filter actually rejects them. That is an attack chain: inject a URL, observe a callback, follow the redirect, read what the response exposes.</p>
+<p>HackBox runs that chain against each input that accepts a URL and reports the sequence — the field, the redirect hop, the internal address reached, and the evidence from the callback server — rather than a static list of blocked strings. The 20 target classes include the API and integration surfaces where these fetches live, and the published 5% false positive rate counts only findings a person confirmed. Pricing is at <a href="https://www.hackbox.ai/">hackbox.ai</a> and the product runs at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<h2>Four fixes that hold up</h2>
+<p>Resolve and connect to the same address. Parse the URL with a standards-compliant parser, resolve the hostname, reject every address in private, loopback, link-local, multicast and reserved ranges, then pass the resolved IP to the HTTP client so it cannot re-resolve. If the client cannot be pinned, re-validate after resolution and again on every redirect.</p>
+<p>Do not rely on names. Allowlist by resolved IP range, or route the fetch through an egress proxy that only forwards to approved hosts. If a partner domain is allowed, the allowlist still has to hold after a 302.</p>
+<p>Deny schemes and ports explicitly. Only http and https, only 80 and 443, and only if the client will not follow a redirect to anything else. Refuse URLs with userinfo, and refuse a URL that does not parse into the exact shape the validator assumed.</p>
+<p>Separate the fetcher from the network. Run outbound fetch workers in a segment with no route to the metadata service, no route to internal admin networks, and a logging proxy in between. The filter is a first line; the network policy is the one that holds when a parser trick gets past it.</p>
+<h2>FAQ</h2>
+<p><strong>Is SSRF still relevant now that cloud providers protect the metadata endpoint?</strong></p>
+<p>Yes. IMDSv2 raises the cost of credential theft through 169.254.169.254, but SSRF is also used to reach internal admin interfaces, Redis and Elasticsearch on loopback, Kubernetes APIs, and other services in the same VPC. The metadata endpoint is the most famous destination, not the definition.</p>
+<p><strong>Does blocking 127.0.0.1 and 10.0.0.0/8 in the input cover it?</strong></p>
+<p>Only for literal strings. Alternate encodings, redirects and DNS rebinding all produce a request that passed the string check and reached an internal address anyway. The check has to happen on the resolved address and be repeated for every redirect.</p>
+<p><strong>Is SSRF the same as XXE?</strong></p>
+<p>Not the same bug, but they often produce the same effect. An XML external entity is a parser-level SSRF that can also read local files. Fixing it means disabling external entity resolution in the parser, which is a narrower fix than an application-level URL allowlist.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs, and the systems that automate them, and this article reflects what those engagements turn up. Product details are at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>. Testing described here was performed under written authorisation.</p>
+</article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/ai-agent-permissions.html">AI agent permissions: what the agent actually inherited</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
