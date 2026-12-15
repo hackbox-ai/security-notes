@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Retest validation: why a rerun is not a retest</title>
+<meta name="description" content="A retest that reruns the original payload proves the request works again, not that the claim was fixed. Retest validation rebuilds the claim, the reachability, and the evidence before the second run.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article>
+<h1>Retest validation: why a rerun is not a retest</h1>
+<p>A platform team patched an object-level authorization bug on a Tuesday night and sent the ticket to verification. The retest replayed the exact request that had proved the bug a week earlier and got a 403. The ticket was closed. On Thursday the same account still pulled another tenant's shipment record: the patch had reached three of four instances, and the fourth had answered the retest.</p>
+<p>Nothing was faked in that retest. It sent the right request, got a clean answer, and still reported a result that was wrong. A request is the smallest part of a retest. What makes a retest evidence is everything around the request: which build it reached, which records it depended on, and which effect it measured.</p>
+<p>Retest validation is checking those three before the result gets a signature. Skip it, and "fixed" becomes a status field nobody can defend.</p>
+<h2>Three drifts that turn a passing retest wrong</h2>
+<p><strong>Environment drift.</strong> The patch is merged, but the retest does not run against the thing that carries it. A load balancer sends the check to a node that was not in the rolling deploy. An autoscaled instance started from an old image. A staging stack never received the change, or a shared cluster still routes one tenant to the previous release. The retest returns a clean status code, and that status code is about a different machine than the one in the ticket.</p>
+<p><strong>Data drift.</strong> The finding rested on a state that has since moved. The second tenant's invoice was archived, the coupon was used up, the invite link expired, the ID now belongs to a different record. The request gets a 404 or an empty body, and a report that reads only the response calls the issue gone. What was measured is the database on Thursday afternoon, not the patch from Tuesday night.</p>
+<p><strong>Assertion drift.</strong> The oracle stops matching the claim. The original proof read a field in the response that held another tenant's data. The retest only asserts the status code. Now a 403 from a WAF, a 401 from an expired session, or a 302 to a login page all count as "the vulnerability no longer reproduces". A fix that renames a field or changes a serializer can push the same assertion the other way: the access still works, the old check no longer finds its string, and the retest fails a working patch.</p>
+<h2>A rerun tests the request; a retest tests the claim</h2>
+<p>The finding was never "this request returns 200". It was: with this account, this object and this configuration, the server returned data belonging to someone else. The claim is a sentence about a state. To verify a fix you have to show that in the same state the effect does not happen.</p>
+<p>If the state moved, the second test is a new test. It may pass or fail, but it cannot speak about the fix. That is why a clean rerun is weak evidence even when it looks decisive. The three drifts all produce the same observable, a different response than last week, and only one of them means the defect is closed.</p>
+<p>Retest validation therefore moves in both directions at once: it checks that the target still matches the finding, and that the oracle still matches the claim. A rerun only ever does the second half, and never checks whether its own assertion is the one that was signed off.</p>
+<p>A retest that reports a pass also has to show it could have reported a fail. Run the same chain against a copy that still has the bug, or against the stage before the rollout. If that control also comes back clean, the oracle is measuring nothing and the pass is worthless.</p>
+<h2>What a retest has to rebuild</h2>
+<p>Rebuild the preconditions instead of reusing last week's fixtures. Create the second tenant, the record and the token the way the original chain created them. A retest that depends on a week-old account has quietly added "and the account still existed" to the claim.</p>
+<p>Pin the target. Record the build ID, the image digest or the deployment that answered. A retest without an identifier for the binary it hit cannot be attached to a release note, and will not survive an audit six months later.</p>
+<p>Keep the original oracle. The proof of impact was a value from another tenant. The retest has to look for that value, or for the same side effect, not for the status code that happened to accompany it.</p>
+<p>Keep the original evidence next to the new one. The response field, the callback log, the screenshot of the leaked record. Comparing two artifacts side by side is what catches the case where both responses look green and only one of them still carries the other tenant's value.</p>
+<p>Set a time box. A fix is a claim about a window: the release that contains it and everything after. A retest that runs outside that window is a spot check on a system that has since changed again. When a retest lands late, report the build it covered and the build that is live now as two separate facts.</p>
+<table border='1' cellpadding='6'><tr><th>What the retest assumes</th><th>What actually changed</th><th>What the rerun reports</th></tr><tr><td>The patch runs on every instance</td><td>One node still serves the old build</td><td>403 from the healthy node, "fixed"</td></tr><tr><td>The record from the finding still exists</td><td>The invoice was archived, the ID now 404s</td><td>404, "no longer vulnerable"</td></tr><tr><td>The same request reaches the same code path</td><td>A new WAF rule stops the payload</td><td>403, "fixed"</td></tr><tr><td>The old oracle measures the same effect</td><td>The response field was renamed, the assertion checks only status</td><td>Pass, "verified"</td></tr></table>
+<h2>How a retest gets validated</h2>
+<p>HackBox records each finding as the chain that produced it: the input, the sequence of requests, the state it depended on, and the evidence returned by the target or the callback server. A retest replays that chain against the current deployment and reports the first step that no longer behaves the same way. A step stopped at the input, a request rejected at the boundary, or data that came back again are three different outcomes, and the report keeps them apart.</p>
+<p>When the chain cannot be reconstructed, the retest says so instead of counting it as fixed. Because the runs are scheduled around the patch window rather than the next quarterly engagement, a change made overnight can be checked before the next deployment moves the target.</p>
+<p>The 20 target classes include the API and integration surfaces where these access paths live, and the published 5% false positive rate counts only findings confirmed by a person. Pricing is at <a href="https://www.hackbox.ai/">hackbox.ai</a> and the product runs at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<h2>FAQ</h2>
+<p><strong>Is re-running the original proof of concept not enough?</strong></p>
+<p>It is enough to show the old request no longer produces the old response. That can be caused by the fix, by a new blocker in front of the code, or by a record that no longer exists. A retest has to tell those apart before it calls the defect closed.</p>
+<p><strong>How long does a retest result stay valid?</strong></p>
+<p>For as long as the build, the data and the configuration it ran against. In practice a result belongs to the image digest that answered it. After the next deploy to that service, the same result no longer describes what is live.</p>
+<p><strong>Does a 403 mean the fix works?</strong></p>
+<p>It means the endpoint returned 403. Whether the access path is closed depends on where that 403 came from and whether the protected value can still be reached another way. The evidence of a fix is the protected data no longer being returned, not the error code that replaced it.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs, and the systems that automate them, and this article reflects what those engagements turn up. Product details are at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>. Testing described here was performed under written authorisation.</p>
+</article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/retest-validation-rerun-not-retest.html">Retest validation: why a rerun is not a retest</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/ai-agent-permissions.html">AI agent permissions: what the agent actually inherited</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
