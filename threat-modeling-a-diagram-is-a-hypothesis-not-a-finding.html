@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Threat modeling: a diagram is a hypothesis, not a finding</title>
+<meta name="description" content="A threat model records what a team believes about its trust boundaries. It does not record what a live request can reach. Use it to choose where to test, then test whether the boundary holds.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article>
+<h1>Threat modeling: a diagram is a hypothesis, not a finding</h1>
+<p>A payments team spent two days on threat modeling: browser to edge, edge to API, API to ledger, ledger to a queue, queue to settlement. Nine services, four trust boundaries, STRIDE applied to every hop. That workshop produced seventeen threats, a mitigation for each, and a diagram everyone in the room trusted. Six weeks later, a test found that a signed-in customer could post a settlement entry for an account that was not theirs. The ledger sat inside a boundary the diagram said only the API tier crossed. In the running build, the API tier forwarded every incoming <code>X-Internal-*</code> header untouched, and the ledger accepted that header as proof of origin.</p>
+<p>The threat model was not wrong about the assets or the flows. It described intent, written in a room, and nobody had compared it with the build since. That is the usual condition of a threat model: accurate on the day of the workshop, untested on every day after.</p>
+<p>Threat modeling earns its place at the start of the work. It is the cheapest way to agree on what matters, where trust changes hands, and which threats deserve a week of someone's attention. It turns into a liability once the output is treated as a finding. Every boundary on the diagram is a claim that one side cannot reach the other, and a claim about a running system is worth exactly what a request shows it to be worth.</p>
+<h2>What the workshop actually produces</h2>
+<p>Strip the notation away and a threat model is four lists: the things in the system, the boundaries where one actor's authority ends and another's begins, the threats that would cross each boundary, and the controls supposed to stop them.</p>
+<p>Each entry describes a system that either does not exist yet or exists in a different shape from the drawing. "Only the API tier can reach the ledger" is a belief about routing and identity. "The queue is internal" is a belief about network placement and deployment rights. Writing them down is worth the effort, because a team can argue with a sentence in a way it cannot argue with a feeling. They stay beliefs until something is sent at the boundary.</p>
+<p>The workshop makes assumptions shared, visible and countable. It cannot make them true, and it is not meant to. The mistake comes afterward, when the document is filed as proof that those boundaries were checked.</p>
+<h2>Three places the drawing and the build drift apart</h2>
+<p>Drift is ordinary. Systems change between the workshop and the next release, and every change is a chance for a clean diagram to stop describing the thing it drew.</p>
+<p><strong>Routing and exposure move quietly.</strong> A service migrates, a shared gateway takes over a route, a deployment leaves an extra listener attached to the same process. The diagram still shows the old path. Exposure is a property of today's network, and the picture is from last quarter.</p>
+<p><strong>Sub-paths never get drawn.</strong> A process box hides queue consumers, webhook receivers, scheduled jobs, export endpoints and leftover admin handlers. They inherit the trust the box was granted while each parses its own input and carries its own mistakes. The boundary was drawn around the box, not around each entry point.</p>
+<p><strong>Identity travels further than the boundary.</strong> Diagrams show where traffic stops. They rarely show how the receiver learns who the caller is. When that knowledge arrives in a header a gateway set, a token nobody checked the audience of, or a query parameter a service falls back to, the boundary exists only on paper. What enforces a trust boundary is the identity check inside the receiving process, and nothing upstream of it.</p>
+<table border='1' cellpadding='6'><tr><th>What the model assumes</th><th>Where the build usually differs</th><th>Test that settles it</th></tr><tr><td>Only the API tier can reach the ledger</td><td>A shared gateway, a forwarded internal header or an admin route crosses the boundary</td><td>Send the call from a customer session and from the internet; record what the ledger accepts</td></tr><tr><td>One service box is one process</td><td>The box hides queues, webhooks, exports and debug handlers, each with its own parser</td><td>List every route and consumer the service exposes, then send out-of-role input to each</td></tr><tr><td>A trust boundary authenticates the caller</td><td>The edge authenticates; the service reads identity from whatever the edge forwarded</td><td>Remove, duplicate or swap the identity field and see which copy the service uses</td></tr><tr><td>The internal network is trusted</td><td>Build jobs, dependencies and misrouted requests run inside that zone</td><td>Test with a credential the zone itself issues</td></tr><tr><td>The diagram is current</td><td>It predates the last migration and nobody updated it</td><td>Compare the drawing with live routes and service config before relying on either</td></tr></table>
+<h2>A boundary is only real from the blocked side</h2>
+<p>A trust boundary makes one specific promise: a request from this side cannot cause an effect on that side. The only way to check it is to stand on the side that is meant to be blocked and send the request with the authority that side can obtain. An anonymous visitor. An ordinary signed-in account. A partner key issued for one narrow purpose. A worker token from the same zone, when that is the boundary in question.</p>
+<p>Testing from the allowed side shows the service works. It says nothing about the boundary, because the call never tried to cross it. Sending from the blocked side and keeping the response turns "internal only" from an adjective into a result. If the call gains an effect, the boundary is a drawing. If it gains nothing, the boundary held on this build, for this identity, on this day.</p>
+<p>None of this depends on the model being current. A test from a customer session will find the forwarded header whether or not the diagram ever drew the API tier. The model tells you which tests are worth sending. It does not replace sending them.</p>
+<h2>Where AI helps with modeling</h2>
+<p>A language model is useful before the first request goes out. Give it architecture notes, an API description or a repository, and it will propose threats per boundary, draft the assertion each implies, and fill the gaps a two-day workshop skipped. For a team that has never modeled anything, that is a large step up from a blank page.</p>
+<p>The limitation sits in the input. A model reasons over the description it receives, and that description is the same artifact that drifts. It can suggest that an internal header should not be trusted; it cannot tell you whether your gateway strips it. It can list forty plausible threats in a minute, and forty untested threats are forty open questions, no safer than seventeen. The list starts paying off when each item becomes a request with a recorded response.</p>
+<h2>Turning threats into testable assertions</h2>
+<p>Take each threat and rewrite it as a sentence with three parts: the position, the action, and the effect that must not happen. "A signed-in customer sets an internal header and posts a settlement entry" becomes: from a customer session, a request to the ledger endpoint must not create or change a settlement entry. That sentence has a pass condition now, and it produces evidence that can be attached to a ticket.</p>
+<p>Two habits keep the list honest. Attach each assertion to the change that could falsify it. A service migration or a new gateway rule invalidates the routing assumptions above, so the assertions tied to that boundary return to the run queue that day, not at the annual review. Keep what came back, too: the request, the state it depended on, and the response that showed the effect. Without the response, the next person is arguing from memory about a test nobody can repeat.</p>
+<p>HackBox records each finding as the chain that produced it: the input, the sequence of requests, the state the target was in, and what the target or its callback returned. A threat without such a record stays an open question in the queue; a threat with a response sequence becomes a finding with an owner. The scanning window runs 7/24 across web applications, APIs, cloud services and the middleware between them, covering 20 target classes, and the published 5% false positive rate counts only findings a person confirmed. Pricing is at <a href="https://www.hackbox.ai/">hackbox.ai</a> and the product runs at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<h2>FAQ</h2>
+<p><strong>Is a threat model cheaper than a test?</strong></p>
+<p>Usually, and that is the point. It is a plan for spending test time well: it tells you which boundaries are worth attacking first. A plan is not a result. The workshop decides where to look; the requests decide what is there.</p>
+<p><strong>We refresh the diagram every year. Is that enough?</strong></p>
+<p>The diagram needs to change when the system changes, not when the calendar turns. One migration that adds a route or moves a service can falsify a boundary assumption between two annual reviews. Tie the refresh to architecture changes and re-send the assertions attached to the changed boundary.</p>
+<p><strong>Can AI replace the workshop?</strong></p>
+<p>It can shorten enumeration and widen the candidate list. It cannot establish which candidates are real against your deployment, because that depends on how your build forwards identity, routes traffic and parses input. Use it to ask better questions, not to close them.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and the systems that automate them, and this article reflects what those engagements turn up. Product details are at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>. Testing described here was performed under written authorisation.</p>
+</article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/retest-validation-rerun-not-retest.html">Retest validation: why a rerun is not a retest</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
