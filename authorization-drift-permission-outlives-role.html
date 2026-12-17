@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Authorization drift: the permission that outlives the role</title>
+<meta name="description" content="A clean role review can still leave old grants working. Send the request that used to succeed, with the token and session from before the change.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article>
+<h1>Authorization drift: the permission that outlives the role</h1>
+<p>A user moved from the payments team to support on a Tuesday. The ticket closed the same day: role changed, admin scope removed, access log attached. On Thursday a support engineer's session still reached the settlement endpoint. Nothing in the role table had changed since the ticket closed. The old decision was still cached, and the token issued on Monday carried the removed scope until it expired.</p>
+<p>That is authorization drift. This is the gap between the permission state an audit shows and the permission state a request actually meets. The audit reads current configuration. The request reads whatever the service kept: a token from before the change, a group membership resolved at login, a credential copied into a build job months ago.</p>
+<p>A reviewer can approve every row in the access sheet and still miss this. The sheet has no column for the gap between Tuesday's removal and Thursday's success.</p>
+<h2>What a role review actually checks</h2>
+<p>Most reviews answer one question: who is allowed now? An owner walks through a list of roles, checks the people attached to each one, and signs off. That process is good at finding obvious over-grants. A person with an admin role who should be a viewer is easy to spot.</p>
+<p>That process cannot answer a second question: who is still allowed after the grant was taken away? That question involves time. It needs the state before the change, the state after it, and a request made with the first state against the second. Nobody writes that down in a spreadsheet, because the old state is absent from the console.</p>
+<p>The review also tends to trust the identity provider as the single source of truth. In practice, services cache pieces of identity at different moments. A token is a snapshot. A group lookup is a snapshot. A service credential is a snapshot that can outlive the person who created it. Each snapshot has an expiry, and most of them are longer than a same-day role change.</p>
+<h2>Three places the old grant survives</h2>
+<p>The table below lists the places where a removed permission keeps working. The last column is the only one that matters: a request you can send twice, before and after the change.</p>
+<table border='1' cellpadding='6'><tr><th>Where the grant lives</th><th>What the review assumes</th><th>Where the old state survives</th><th>Test that settles it</th></tr><tr><td>Token claims</td><td>Removing the role changes the caller immediately</td><td>A token issued before the change keeps the old scope until expiry</td><td>Save a pre-change token, revoke the role, replay the same call</td></tr><tr><td>Group inheritance</td><td>Nested groups resolve on every request</td><td>Membership was resolved at login and cached for the session</td><td>Move the account out of the group, reuse the open session</td></tr><tr><td>Service credential</td><td>Rotating the owner removes the access</td><td>The credential was copied into a job and never rotated</td><td>Disable the owner, call the API with the copied credential</td></tr><tr><td>Authorization cache</td><td>A deny takes effect on the next call</td><td>The allow decision is cached for a few minutes</td><td>Repeat the allowed request, record how long the window lasts</td></tr><tr><td>Row-level grant</td><td>Policy reads the current role from the directory</td><td>The role is denormalized into the token or a database column</td><td>Compare the role in the token with the role on the record</td></tr></table>
+<p>None of these failures look like a broken access control bug in code review. The handler checks a field and makes the right decision based on what it was given. The problem is which copy of identity it was given, and when that copy was made.</p>
+<h2>The request that settles it</h2>
+<p>Pick one permission you recently revoked. Find a request that used to succeed because of it. Then reconstruct the caller from before the revocation: the same token, the same session cookie, the same service credential. Send it now and read the response.</p>
+<p>A 403 is not enough. You also want to know which component made the decision. Check the service log for the role it evaluated and compare it with the directory. If the service trusted a claim from the old token, the log will show the old role even though the directory shows the new one. That difference is the drift, and no amount of configuration review will close it.</p>
+<p>Run the check twice in a short window. First immediately after the change, then again after the cache expiry you expect. If the first call succeeds and the second fails, you have measured how long the old permission lived. That number is more useful than a policy that says revocation is immediate.</p>
+<p>For credentials that cannot be replayed safely, use a staged account. Give it a scope, record what it can reach, remove the scope, and try the same calls from a test host. The test does not need production data. It needs the same authorization path.</p>
+<h2>Why a model can list roles and still miss drift</h2>
+<p>A model is good at reading the access sheet and suggesting which roles look too broad. It can draft the request you should send after a role change and name the headers that carry identity. That saves time on the first pass.</p>
+<p>The model cannot tell you whether the cached decision in a running service expired after four minutes or forty. That answer is in the response and the log, not in the documentation. A generated finding about stale permissions is a topic for a test, not evidence that the test was run.</p>
+<p>The division of work is simple. Let the model build the list of crossed states and candidate requests. Run those requests against the deployed service. Then feed the actual status codes and log lines back into the next round of questions. Each round gets narrower because the result removes a guess.</p>
+<h2>Turning a revoked grant into a test</h2>
+<p>HackBox treats revocation as a check with a time axis, not a one-time form. A test records the scope a caller had, performs the removal, and then replays the same request at two points in time. The assertion is not a statement about the directory. It says the endpoint returns 403 with the pre-change token after the change.</p>
+<p>That assertion can live with the service tests. It fails when someone extends a token lifetime, adds a cache layer, or starts copying a credential into a new job. Those are exactly the changes that create drift, and none of them show up in a role review.</p>
+<p>Make the table above part of the test plan. Each row becomes one pair of requests: before the change and after it. Keep the responses next to the ticket that removed the access. A reviewer who wants to know whether Tuesday's change held can then read Thursday's result rather than trust the checkbox.</p>
+<p>The product is described at <a href="https://www.hackbox.ai/">hackbox.ai</a>, and the automated testing work is at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>. The same revocation checks are part of <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<h2>FAQ</h2>
+<p><strong>Does removing a role revoke access immediately?</strong></p>
+<p>Not necessarily. It changes the directory entry. Tokens, cached decisions and copied credentials each keep their own copy of the old state until they expire or are rotated.</p>
+<p><strong>Is a 403 right after the change enough to close the ticket?</strong></p>
+<p>Only if you know the cache window. A denial on the first call can turn back into an allow when a stale entry is refreshed. Test again after the expected expiry.</p>
+<p><strong>Can a scanner find authorization drift?</strong></p>
+<p>It can find roles that look wrong on paper. Drift is a sequence across time, so it has to be reproduced by sending the old request against the new state.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and systems that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p>
+</article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
