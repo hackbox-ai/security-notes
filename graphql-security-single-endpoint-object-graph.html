@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GraphQL security: one endpoint, every object behind it</title>
+<meta name="description" content="A list query filters by tenant and a node lookup does not. GraphQL puts every field behind one URL, so authorization has to be tested per field and per object, not per route.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article>
+<h1>GraphQL security: one endpoint, every object behind it</h1>
+<p>A mobile client added one line to its invoice screen: a link to download the PDF. The query behind it asked for the invoice by node id. Someone changed a few characters in that id and received another company's invoice. The list query never showed it, because the list filter checked the tenant. The single-object path loaded the row and returned the field that was asked for.</p>
+<p>Nothing in the request was malformed. It was a valid GraphQL query, sent with a logged-in session, against the documented schema. The client was allowed to call it. The assumption that failed was the quiet one: checking the list covers the lookup.</p>
+<p>GraphQL security problems tend to have this shape. The transport gives you one URL and a query language, so the unit of access is not a route but every field reachable from a root. Authorization has to be decided there, per field and per object. Teams keep testing it per route instead.</p>
+<h2>One URL hides the surface</h2>
+<p>In a REST API, routes are the unit an authorization test counts. There are N paths, and each one gets a row in the checklist. In GraphQL there is one path, usually /graphql, and the schema behind it accepts combinations nobody wrote a test for.</p>
+<p>The same trait changes what rate limiting protects. One HTTP request can carry a batch of aliased queries, or a query that walks a relationship and returns more rows than any REST list would. A limit counted in requests per minute sees one request.</p>
+<p>That is why WAF rules, endpoint protection and per-IP rate limits do not cover this surface on their own. They were built for the shape GraphQL doesn't have.</p>
+<h2>Where GraphQL authorization leaks</h2>
+<p>The table lists five common leak patterns. None of them needs an injection or a malformed payload. Each is a valid query that asks for one field more than the caller should receive.</p>
+<table border='1' cellpadding='6'><tr><th>Pattern</th><th>What the team assumes</th><th>What happens in practice</th><th>Test that settles it</th></tr><tr><td>List vs direct lookup</td><td>The list applies the ownership filter, so every path is filtered</td><td>The node or id lookup returns any object by its id</td><td>Fetch one record by id using an ordinary session</td></tr><tr><td>Field-level data</td><td>The type is protected, so its fields are protected</td><td>The type is readable and a sensitive field is not checked</td><td>Add one extra field to the same selection</td></tr><tr><td>Aliases and batching</td><td>The rate limit counts requests</td><td>Fifty aliases return fifty objects in one request</td><td>Repeat one query through aliases, count objects</td></tr><tr><td>Interfaces and fragments</td><td>Authorization on the interface covers implementers</td><td>An inline fragment on an admin type adds unchecked fields</td><td>Enumerate implementers, request each one</td></tr><tr><td>Introspection off</td><td>No introspection means no one can see the schema</td><td>Validation errors suggest field names one by one</td><td>Send a misspelled field, read the suggestion</td></tr></table>
+<h2>Read the schema as an attack surface list</h2>
+<p>Start from the schema instead of the app screens. When introspection answers, it hands over types, fields, arguments and relationships in machine-readable form. When introspection is disabled, the client bundle still carries fragments and query text that reveal most of the shape, and validation errors leak the rest one field at a time.</p>
+<p>From that, draw a matrix. Rows are operations or fields; columns are roles, and for each role the owner and non-owner variant. Every cell asks the same question: whose data came back? A field that only admins should read is not checked once as a type; it is checked for every role that can reach the type.</p>
+<p>After the grid, look for the connecting edges: fields that return interfaces or unions, arguments that accept ids, and relationships that walk from a list into records that belong somewhere else. Those edges are where per-route thinking stops describing the code.</p>
+<h2>Test with the queries the client already sends</h2>
+<p>The cheapest fixtures are the queries the app sends anyway. Record a real session, capture its operations, keep the headers that carry the token. Then send the same operation with one change: swap one id, add one field, wrap the same selection into aliases, replace a concrete type with an inline fragment.</p>
+<p>Each answer is still a legitimate query against the same endpoint. Compare what returns for the owner, another user in the same tenant, a user in a different tenant, and a user whose role should not reach the field at all. GraphQL answers 200 even when a field is denied: partial data under data, messages under errors. A test that only reads status codes misses partial disclosure completely, so the assertion has to inspect the payload field by field.</p>
+<p>Depth limits and complexity limits matter, but they answer a different question. They cap how deep or expensive one query may be. They do not say who may read what, and a shallow query one level deep can return thousands of objects.</p>
+<p>HackBox builds this matrix from the schema and records the expected answer per role before a release. Each row is a query, each role a column, each cell a rule: allowed, denied, or denied by omission. When a resolver changes, the cell that flips is the regression.</p>
+<h2>From a one-off query to a standing suite</h2>
+<p>A one-time probe is useful for one release. What keeps GraphQL security from slipping is a suite that treats every cell of the matrix as a fact the build can verify.</p>
+<p>Start with the operations the app actually performs. For each one, generate the neighbour variants: another tenant's id, one extra sensitive field, the same selection behind twenty aliases, the interface replaced with each implementer. Compare the response against the role's rule, field by field, and treat a leak of a single field as a failure.</p>
+<p>Keep the rules next to the schema. When someone adds a field, marks it nullable, or exposes a new implementer of an interface, the matrix grows with it, and a test already exists for the roles that can reach the new path. That is the difference between a schema review meeting and a check that keeps running after it.</p>
+<p>For the wider testing model, the platform overview is at <a href="https://www.hackbox.ai/">hackbox.ai</a>. The field-level authorization checks described here are what the testing service at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> runs against live GraphQL endpoints, and the same matrix applies to <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> workflows that run under concurrent load.</p>
+<h2>FAQ</h2>
+<p><strong>Can a scanner find GraphQL authorization bugs?</strong></p>
+<p>Partially. A scanner can list the schema and try obvious inputs. It rarely knows which field is sensitive for your product or which role should be denied, so the ownership and field-level comparisons still have to be written.</p>
+<p><strong>Is disabling introspection enough protection?</strong></p>
+<p>No. Clients still need the query text, so the shape travels in the app bundle. Validation errors also suggest valid field names. Introspection is convenience for developers; it was never an access control.</p>
+<p><strong>Does a query depth limit stop data dumping?</strong></p>
+<p>No. A flat query one level deep with aliases can pull many objects in one request. Depth limits cap nesting, not how much of the graph one query may read.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and systems that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p>
+</article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/graphql-security-single-endpoint-object-graph.html">GraphQL security: one endpoint, every object behind it</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
