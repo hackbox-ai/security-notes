@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CORS misconfiguration: a 200 response is not read permission</title>
+<meta name="description" content="A list query filters by tenant and a node lookup does not. GraphQL puts every field behind one URL, so authorization has to be tested per field and per object, not per route.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article>
+<p>A team shipped single sign-on and every API call returned 200. The dashboard on a different subdomain got nothing back. A month later a report described the reverse failure on that same API: a page on an unrelated site pulled account details out of a logged-in session. Both cases showed 200s. The headers differed, and neither set appeared in the test plan.</p>
+<p>Status-code tests miss CORS misconfiguration. The server answers as coded, the code reads 200, and the browser decides what the script receives. That decision happens after the response arrives. A status-code test sees none of it.</p>
+<h2>CORS is a read rule for the browser, not a login rule for the server</h2>
+<p>The browser enforces Cross-Origin Resource Sharing. A page at one origin requests data from another; the browser sends the request, then checks the response headers before releasing the body. A mismatch gives the script an opaque failure. The network tab shows a complete 200 response either way.</p>
+<p>Authentication identifies the caller. Authorization limits what that caller can do. CORS decides which origins can read the response. A cross-origin feature needs all three. Passing the first two leaves the third untested.</p>
+<p>An API can be fully authorized and still readable from a page the user never intended to trust. The application sets the response headers; the browser applies them.</p>
+<h2>Preflight and the real request are two different checks</h2>
+<p>A PUT, a DELETE, or a request carrying a custom header such as an authorization token gets an OPTIONS preflight first. The browser asks permission, then sends the real request and checks its response again.</p>
+<p>Two decisions, two sets of headers. The preflight can return <code>Access-Control-Allow-Origin: https://app.example.com</code> and <code>Access-Control-Allow-Methods: GET, POST</code> while the real response echoes another origin or drops <code>Allow-Credentials</code>. An OPTIONS-only test passes and says nothing about the GET.</p>
+<p>Simple requests skip preflight. A GET with no custom header goes straight out, and the server processes it, side effects included, before the browser checks the response. An allowlist that lives only in the OPTIONS handler leaves the real endpoints untouched.</p>
+<h2>Five ways the headers go wrong</h2>
+<p>Five patterns from real reviews. Every one returns a normal response and an ordinary status code.</p>
+<table border='1' cellpadding='6'><tr><th>Pattern</th><th>What the team assumes</th><th>What actually happens</th><th>Test that settles it</th></tr><tr><td>Origin echo with credentials</td><td>Mirroring the request origin keeps the app flexible</td><td>Any site the user visits can read authenticated data</td><td>Send a foreign Origin with a session cookie, read the response headers</td></tr><tr><td>Wildcard with credentials</td><td><code>Access-Control-Allow-Origin: *</code> opens only public data</td><td>Browsers reject the combination, so teams add credentialed exceptions by hand</td><td>Compare the header set for anonymous and authenticated calls</td></tr><tr><td>Suffix or prefix match</td><td><code>*.example.com</code> covers trusted subdomains only</td><td>A domain ending in the same string also matches, including one nobody owns anymore</td><td>Try a lookalike domain and a stale subdomain from DNS history</td></tr><tr><td>Missing Vary: Origin</td><td>One cached response fits every caller</td><td>A cached response for one origin is served to another</td><td>Send two origins through the same CDN path, compare cached headers</td></tr><tr><td>Trusted internal host left behind</td><td>The old partner portal was decommissioned</td><td>Its DNS still resolves and the header rule still trusts it</td><td>Enumerate historical hostnames, check which ones still get an allow origin</td></tr></table>
+<p>No exploit payload is involved. Change one header, read what comes back.</p>
+<h2>Test the matrix, not the endpoint list</h2>
+<p>Test CORS misconfiguration as a matrix. Rows are origins: the app itself, a sibling subdomain, a lookalike string, a foreign domain, and <code>null</code> from a sandboxed frame. Columns are methods, credential modes, and custom headers such as a token header. In each cell, ask one thing: does the browser hand this response to that script?</p>
+<p>Read the answer from four headers. <code>Access-Control-Allow-Origin</code> must name the origin under test exactly, or be a wildcard when no credentials are involved. <code>Access-Control-Allow-Credentials: true</code> cannot sit next to a wildcard. <code>Access-Control-Expose-Headers</code> decides which response headers the script can see. <code>Vary: Origin</code> tells a cache that the answer is origin-specific. Any miss fails the cell, even with a correct body.</p>
+<p>Repeat the interesting cells without preflight. Send a plain GET with an Origin header and inspect the response, once with cookies and once without. Check a cache hit and a cache miss. One header decides who reads the data.</p>
+<p>HackBox records the expected header set for each cell before a release and compares it against what the running service returns. One rule per cell ties the review to behavior, not to a written policy. When a gateway changes its header handling, the failing cells name the origin and method that lost their boundary.</p>
+<h2>Keep the matrix after launch</h2>
+<p>A one-time probe finds the current CORS misconfiguration and nothing else. Header rules live in gateways and reverse proxies, where they get edited without touching application code. The fix is a suite that runs the same matrix on every deployment.</p>
+<p>Keep the rules next to the service. A new origin, a changed credential mode, or header rewriting moved from app to gateway already has a cell in the matrix. A missing <code>Vary: Origin</code> fails the cell. So does a trusted host with no owner. Fix both while the change is fresh.</p>
+<p>For the wider testing model, the platform overview is at <a href="https://www.hackbox.ai/">hackbox.ai</a>. The header-matrix checks described here are part of the API work run against live services at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<h2>FAQ</h2>
+<p><strong>Does a 200 response mean the CORS setup is fine?</strong></p>
+<p>No. A 200 shows the server answered. The browser withholds the body when the origin, method, credential mode, or exposed headers do not match. Read the response headers.</p>
+<p>**Is <code>Access-Control-Allow-Origin: *</code> safe for a public API?**</p>
+<p>The combination works for anonymous data and breaks with credentials. The risky setup adds a credentialed exception for one partner and leaves the wildcard in place for everyone else.</p>
+<p><strong>Do I need to test both preflight and the real request?</strong></p>
+<p>Yes. The two checks use different headers and rules. A passing OPTIONS response says nothing about the GET or POST after it. Simple requests send no preflight.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and systems that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p>
+</article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/cors-misconfiguration-preflight-read-permission.html">CORS misconfiguration: a 200 response is not read permission</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
