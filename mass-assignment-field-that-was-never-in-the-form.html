@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mass assignment: the field nobody put in the form</title>
+<meta name="description" content="A request can pass authorization and still change a field the form never showed. mass assignment lives in object binding, so test the writable-field gap across every path that reaches the binder.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article>
+<p>A profile form had one input for a display name. A support ticket showed the same account wearing an admin badge. The user had not stolen a token or replayed somebody else's request. The update call carried one extra JSON field, and the binding layer wrote that field into the account row. Authorization passed: the user owned the account. Nothing in that check limited which columns on the owned row the user could set. Mass assignment lives in that gap.</p>
+<p>An authorized endpoint answers 200. The client supplies the object shape. The server decides how much of that shape reaches storage. When both sides use one model class, a field absent from the UI becomes a write target.</p>
+<h2>The request model and the stored model are different things</h2>
+<p>The form specification lists the fields the team meant to expose. The database row, the ORM object, and the internal API response carry more fields. A binder that accepts the stored type as its input copies every field the client sends. That is how <code>isAdmin</code>, <code>verified</code>, <code>plan</code>, <code>balance</code>, <code>ownerId</code>, and <code>status</code> turn into request parameters.</p>
+<p>Authorization answers who may call the update. Binding answers what the call may change. Both checks run on the same request, and a pass from one says nothing about the other. A user who can edit their own profile is authorized. A user who can set their own role is a separate finding.</p>
+<p>Frameworks expose the seam. Rails has strong parameters, Laravel has fillable and guarded, Django separates forms from models, Spring can bind a request body straight into an entity, and JavaScript spreads client JSON into a database update. Every framework has a safe path and a shortcut. The shortcut binds the stored object.</p>
+<p>The distinction shows up in code. A controller that accepts <code>UserParams</code> and assigns six fields has a boundary. A controller that accepts <code>User</code> and saves it has none. The second version is shorter, picks up every new column on its own, and keeps no record of which fields the browser was meant to control. Reviewers read the route and the authorization annotation, then move on. The binder signature carries the finding.</p>
+<h2>Where the extra fields arrive</h2>
+<p>Three sources supply them. A crafted client sends a field the UI never rendered. A proxy or test harness replays a captured request after adding one field. A bulk import endpoint accepts an array of objects and runs the same binder over every element.</p>
+<p>Nested paths widen the surface. <code>profile.displayName</code> is expected. <code>profile.role</code> travels inside the same object. Array indexes do the same work for bulk operations: <code>users[3].role</code>. A filter that inspects only top-level fields sees a clean request.</p>
+<p>Content type does not change the rule. JSON bodies, form-encoded posts, query strings on a GET-to-POST bridge, and XML import endpoints all feed the same binding layer. Tests that cover JSON alone leave the other paths untested.</p>
+<p>Captured traffic helps here. Proxy the normal flow, save every request that writes state, and replay it with one added field. The replay keeps the session, CSRF token, and content type of the original request, so the only variable is that field. Run it against a test account whose state you read back directly.</p>
+<h2>Five patterns that pass code review</h2>
+<table border='1' cellpadding='6'><tr><th>Pattern</th><th>Why it looks fine</th><th>What the test sends</th></tr><tr><td>Top-level extra field</td><td>Request type mirrors the database model</td><td><code>role=admin</code> beside <code>displayName</code></td></tr><tr><td>Nested object</td><td>Validator checks the parent's type, not its fields</td><td><code>profile.verified=true</code> inside a valid profile</td></tr><tr><td>Bulk array</td><td>Each element passes a shape check</td><td>One extra field in element three</td></tr><tr><td>Full replace PUT</td><td>Client sends a complete object</td><td>A computed field with a chosen value</td></tr><tr><td>Import endpoint</td><td>Built for admins, reachable by any signed-in user</td><td>A row with <code>ownerId</code> set to another account</td></tr></table>
+<p>Bulk endpoints deserve the closest look. A single update has one request type and one call site. An import route takes an array, loops, and calls the same persistence method used by the admin console. The authorization check sits at the route level and passes once for the whole array. Every element inherits that decision.</p>
+<p>The response stays ordinary. A 200 and a short success body tell the tester nothing. The state change is the evidence.</p>
+<h2>Test the gap, not the form</h2>
+<p>Start with the schema. List every writable column on the object, then mark the fields the client is meant to set. The difference is the test set. Send one field from that difference at a time with a value that leaves a trace: a role that changes a menu, a flag that changes a label, an owner id that moves a record.</p>
+<p>Run the same set through every path that reaches the binder. Form post, JSON patch, nested object, array element, and import row. Record which paths drop the unknown field and which persist it. A framework filter applied to one controller leaves the others open.</p>
+<p>Check the read side afterward. An object that returns <code>isAdmin</code> in its API response tells the client the field exists. Guessable names shorten the test. An object that hides its fields still has them in storage, so enumerate from the database schema.</p>
+<p>Record the result as a pair: field name and path. <code>isAdmin</code> through a JSON patch is one cell. <code>isAdmin</code> through the import endpoint is another. A fix that closes the first cell can leave the second open, and a report naming only the field gives the developer no clue which binder to change.</p>
+<p>HackBox runs this field-by-field comparison as part of API testing. The expected write set is recorded per endpoint, and each deployment is checked against it. A new column added to a shared model shows up as a failing cell before it becomes a support ticket.</p>
+<h2>Keep the allowlist next to the model</h2>
+<p>Fix the binding, not the payload filter. Define a request type containing only client-writable fields, bind that type, then copy the allowed values into the stored object. A deny list breaks the next time somebody adds a column. An allowlist travels with the model and fails closed.</p>
+<p>Reject unknown fields at the boundary rather than dropping them silently. A dropped field hides a client bug and a probing attempt in the same way. A 400 that names the field puts both in the logs and turns the next attempt into a detectable event.</p>
+<p>Apply the same type to every path. One import handler that binds the entity directly undoes the work of ten secured controllers. Bulk operations need the same per-element check as single updates. Validating each element with the request type costs more lines than mapping the array straight into entities. That cost is the boundary.</p>
+<p>Schema changes trigger a rerun. A column added for a new feature becomes writable the moment the binder starts accepting the stored type. The field matrix belongs in the deployment check next to the authorization matrix.</p>
+<p>The platform overview is at <a href="https://www.hackbox.ai/">hackbox.ai</a>. The field-by-field API work runs against live services at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<h2>FAQ</h2>
+<p><strong>Does an authorization check stop mass assignment?</strong></p>
+<p>No. Authorization grants the call. Binding decides which fields the call writes. Both must be correct on the same request.</p>
+<p><strong>Is a hidden field in the UI safe?</strong></p>
+<p>No. A hidden or absent input changes nothing about the request the client can build. The server sees the JSON field whether or not a control rendered it.</p>
+<p><strong>Does a 200 response prove the extra field was ignored?</strong></p>
+<p>No. Read the stored object after the update. A successful status and a changed column are the pair that confirms the finding.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and systems that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p>
+</article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/mass-assignment-field-that-was-never-in-the-form.html">mass assignment: the field nobody put in the form</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
