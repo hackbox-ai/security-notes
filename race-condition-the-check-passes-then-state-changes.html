@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>race condition: the check passes, then the state changes</title>
+<meta name="description" content="A request can pass authorization and still change a field the form never showed. race condition lives in object binding, so test the writable-field gap across every path that reaches the binder.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article>
+<p>A balance check read 100. Two requests arrived together. Each read the same 100, each passed the sufficient-funds check, and each wrote back a new balance. The account ended at minus 100. No check was missing. The check ran twice and returned the correct answer both times, at the moment it ran.</p>
+<p>That gap is the whole finding. A service checks one state, decides, and then acts on a different state. Something else changed the value in between. The technical name is time-of-check to time-of-use, and the bug class is a race condition. The code reads as correct because each operation is correct on its own. The fault lives in the ordering the code never controls.</p>
+<h2>The check and the use are two operations</h2>
+<p>Developers write "check, then act" as one thought. The runtime executes two operations with a gap between them. A read of the balance, a comparison, a write of the new balance. A read of a coupon's used flag, a check, a write of used. A read of an inventory count, a check, a decrement. In every case the decision is made against a snapshot, and the write assumes the snapshot still holds.</p>
+<p>Authorization checks have the same shape. The service reads a role, compares it to a required level, then performs the action. A role that changes between the read and the action leaves the decision stale. The token is valid, the signature checks out, the role was adequate when it was read. The action still runs with permission that no longer exists.</p>
+<p>The gap is short. It is also long enough. Two requests do not need milliseconds of overlap; they need the second read to land before the first write commits. Under load, that ordering happens without help. A busy endpoint hands it to you. Queueing, retries, and a slow write on the first request all widen the window.</p>
+<p>State held inside a single process adds a second window. Two workers with their own copy of a counter each pass a local check. The shared store never sees either decision. Scaling out turns a harmless in-memory check into a race that only appears with more than one instance.</p>
+<h2>Five places the window opens</h2>
+<table border='1' cellpadding='6'><tr><th>Pattern</th><th>What the check reads</th><th>What the test sends</th></tr><tr><td>Balance or quota</td><td>Remaining amount</td><td>Two transfers at the same instant</td></tr><tr><td>Single-use coupon</td><td>used = false</td><td>Two redemptions of one code</td></tr><tr><td>Inventory</td><td>count > 0</td><td>Two orders for the last item</td></tr><tr><td>Role or permission</td><td>Current role</td><td>An action racing a role change</td></tr><tr><td>Idempotency key</td><td>Key not seen</td><td>Two requests with the same key</td></tr></table>
+<p>Each row has the same structure. The check reads a snapshot and the write assumes the snapshot still holds. Nothing between them enforces the assumption. A validation function called on the snapshot does not help; it validates a value that is already stale by the time the write runs.</p>
+<p>Look for any decision that depends on a value another request can change. That value is the shared state, and it is the thing to test. Static analysis finds candidates: a SELECT followed by an UPDATE with no condition on the value that was read, a counter kept in process memory, a uniqueness rule enforced in application code instead of the database.</p>
+<h2>A single request proves nothing</h2>
+<p>Send one transfer against a balance of 100. It passes, it writes, the state is consistent. The trace looks clean because there was nothing to race with.</p>
+<p>This is why race conditions survive functional testing and most scanners. A scanner sends one request, reads one response, and moves on. The response says success. The state change that matters only appears when a second request lands inside the window. A report that tested each endpoint in isolation will call this area clean.</p>
+<p>Reproduce the ordering, not the payload. Fire two requests at the same time with the same session, the same headers, and the same body. Hold them until both are ready, then release them together. A barrier in a test client does this reliably. Run the pair a hundred times to turn an intermittent fault into a repeatable one. Vary one thing at a time: two sessions against one record, two endpoints reading one balance, a state change racing an action.</p>
+<p>Slow the window down when you control the build. A deliberate delay between check and write turns a microsecond gap into a second. If the second request passes with the delay, it passes without the delay whenever traffic lines up. The delay is a test instrument, not a fix, and it belongs in a test build only.</p>
+<p>Read the outcome from storage, never from the response. Two 200 responses tell you both requests were accepted. They say nothing about the final balance. Query the record after both settle. A status code describes the request handler; it does not describe the state the handler left behind.</p>
+<h2>Record the interleaving as evidence</h2>
+<p>A report that says "race condition" without the ordering gives a developer nothing to fix. Record the pair: which request read first, which wrote first, and what the stored value was at the end. Two lines of timing are more useful than a paragraph of description.</p>
+<p>HackBox runs these pairs as part of API testing. Each state transition has an expected result, and concurrent requests check whether the result still holds under interleaving. A coupon that redeems twice fails that check before it becomes a support ticket. The expected result is stored per endpoint, so a change in ordering shows up as a failing cell.</p>
+<p>The important variable is the shared state, not the endpoint. Two different endpoints reading the same balance race with each other. Testing them one at a time misses it. Map the state first, then map every path that reads and writes it.</p>
+<h2>Close the window in the state layer</h2>
+<p>Fix the ordering, not the payload. A conditional write does both steps in one operation: update the balance where the value still equals what was read. The write fails if another request changed it first. Optimistic locking with a version column does the same work and gives a clear conflict to report.</p>
+<p>A unique constraint closes the coupon case. Insert a redemption row keyed by the coupon id; the second insert fails at the database. An idempotency key closes the transfer case when the service stores it and returns the first result on a repeat. A key the service ignores closes nothing.</p>
+<p>In-memory counters do not survive this. Move the check into the same transaction as the write, or into the database itself. A lock held across a network call is worse than no lock: it serializes requests while doing nothing to protect the state. Row-level operations and constraints run where the state lives, and they hold for every request.</p>
+<p>Model-level checks help when they run at write time. A validator that rejects a negative balance catches the outcome. It does not explain why two requests were allowed to read the same starting value. Catch both: constrain the write, and make the read-and-write one operation.</p>
+<p>The platform overview is at <a href="https://www.hackbox.ai/">hackbox.ai</a>. The concurrent state checks run against live services at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<h2>FAQ</h2>
+<p><strong>Does a 200 response mean the race did not fire?</strong></p>
+<p>No. Read the stored value after both requests settle. Two accepted requests with one balance are the evidence.</p>
+<p><strong>Does HTTPS stop a race condition?</strong></p>
+<p>No. Transport encryption protects the channel. Both requests arrive encrypted and both read the same stale value.</p>
+<p><strong>Will a rate limit catch it?</strong></p>
+<p>No. Two requests inside the limit both pass. An atomic counter at the state layer catches it.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and systems that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p>
+</article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/race-condition-the-check-passes-then-state-changes.html">race condition: the check passes, then the state changes</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
