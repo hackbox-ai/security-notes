@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>second-order injection: the payload waits for another request</title>
+<meta name="description" content="A request can pass authorization and still change a field the form never showed. second-order injection lives in object binding, so test the writable-field gap across every path that reaches the binder.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article>
+<p>A profile form accepted the display name <code>"&gt;&lt;img src=x onerror=alert(1)&gt;</code> and saved it. The response was clean. The profile page rendered the name as text, so nothing fired there. Three weeks later an administrator opened the user list in the internal console. That page inserted the same name into HTML without encoding it. The handler ran in the administrator's session.</p>
+<p>Nothing went wrong at the moment of the write. The write stored a string. The damage happened on a different request, in a different context, in front of a different user. That is second-order injection. The payload is data on the way in and code on the way out. The two moments are separate requests, and testing either one alone misses the other.</p>
+<p>The word "stored" in stored injection describes where the payload waits. It does not describe when it fires. A payload can wait in a database row, a log line, a filename, a cache entry, a queue message, or a configuration value. It fires wherever that value is read into a context that gives it meaning: an HTML page, a SQL statement, a shell command, a template, a CSV cell, an email body.</p>
+<h2>The write point and the trigger point are different places</h2>
+<p>Developers test the form they can see. The form takes a name, validates its length, writes it to a row, and echoes it back as escaped text. That path is clean. The name also reaches an admin table, an audit log, a CSV export, and a notification email. Each of those reads the same row into a different context. Each one applies its own rules, or applies none.</p>
+<p>The same string carries different meaning in each context. <code>&lt;img src=x onerror=alert(1)&gt;</code> is harmless characters in a database cell. It is markup in an HTML page. A quote followed by a union clause is an ordinary string in a column. It changes the shape of a query when concatenated into SQL. <code>=cmd|' /C calc'!A0</code> is a text value in a field. It is a formula when a spreadsheet opens the exported CSV.</p>
+<p>Context is the whole mechanism. A global input filter that strips angle brackets at the write point does nothing for a payload that triggers through SQL or a spreadsheet formula. An output encoder applied to one page does nothing for the four other pages that read the same row. The fix has to land in the context that executes the value, not in the form that accepted it.</p>
+<p>Trust boundaries make this worse. An admin console runs with more privilege than the user who wrote the value. A scheduled report runs with service credentials. A log viewer is opened by an operator who never sees the public form. The person who supplies the payload is not the person who triggers it. That split is why the finding survives a review of the write path.</p>
+<h2>Five write points and the contexts that read them</h2>
+<table border='1' cellpadding='6'><tr><th>Write point</th><th>Stored as</th><th>Trigger context</th><th>Test to run</th></tr><tr><td>Display name</td><td>User table column</td><td>Admin HTML table</td><td>Save markup, open the console</td></tr><tr><td>User-agent header</td><td>Access log line</td><td>Operations log viewer</td><td>Send markup in the header, open the viewer</td></tr><tr><td>Uploaded filename</td><td>Object storage key</td><td>Download page link</td><td>Use quotes and markup in the name</td></tr><tr><td>Support note</td><td>Database column</td><td>Reporting SQL query</td><td>Store a quote and a union clause</td></tr><tr><td>Account field</td><td>CSV export row</td><td>Spreadsheet opened by finance</td><td>Store an <code>=</code> formula at the start</td></tr></table>
+<p>Every row shares one shape: a write with no visible effect, followed by a read in a context that interprets the value. The write is not the vulnerability. The pair is.</p>
+<p>Look for fields that travel. A value written in one place and displayed in five is a candidate. A value written by an untrusted user and read by a privileged one is a stronger candidate. Ask where each stored field is read, not just where it is written. Search the codebase for the column name. The read sites are the sinks, and each sink needs its own test.</p>
+<h2>A clean response is not evidence</h2>
+<p>The write returned 200. The escaped echo looked right. The scanner sent one request to the form, read the response, and moved on. It reported the parameter as handled. The parameter was handled, on that path, at that moment.</p>
+<p>Second-order injection defeats that loop because the write and the trigger are separate. To test it, split the work into two steps. First write a unique marker into the field: a token that appears nowhere else, wrapped in characters that matter in several contexts. Then enumerate every place the value is read. Open the admin pages. Open the logs. Trigger the export. Run the scheduled report if you can reach its button. Search the whole application for the marker.</p>
+<p>Use a unique marker rather than a generic payload. A marker tells you exactly which read path carried the value, and it leaves a clean record when several fields are tested in the same session. Escalate to context-specific payloads only after you know which context reads it.</p>
+<p>Wait for delayed triggers. A nightly report does not run while you are testing. A cached admin page does not refresh on demand. A queue consumer may process the message minutes later. Record the write, then check back after the job runs. A payload that fires hours later is still a finding, and a test window that closes after five minutes will miss it.</p>
+<p>HackBox treats stored fields as test targets rather than form fields. Each write is followed by a sweep of the read paths that consume it. A marker that appears unescaped in a privileged context becomes a failing case, with the write request and the read request recorded together.</p>
+<h2>Record both requests as evidence</h2>
+<p>A report that names the vulnerable parameter without naming the sink gives a developer nothing to fix. Record the write: the request, the field, and the stored value. Record the read: the request, the context, and the rendered or executed result. Two request pairs with one marker between them make the chain unambiguous.</p>
+<p>Include the account context. State that the write came from a low-privilege session and the trigger ran in an admin session. State which page or job performed the read. A payload that executes in an administrator's browser is a different finding from one that executes in the author's own profile.</p>
+<h2>Fix it in the context that reads</h2>
+<p>Encode output for the context that consumes the value. HTML body, HTML attribute, JavaScript string, URL parameter, and SQL statement each need different handling. One encoder does not cover all five. Use the encoder supplied by the template engine for HTML, and let it run by default on every variable.</p>
+<p>Use parameterized queries for SQL. A query built by concatenating a stored column is a sink even when the column was validated on write. Validation at the write point narrows the input; it does not change the fact that the read builds a query from a string.</p>
+<p>Escape CSV cells that begin with <code>=</code>, <code>+</code>, <code>-</code>, or <code>@</code>, and quote every field. Let the template engine handle HTML rather than assembling markup from stored values. Strip or encode control characters before a stored value reaches a log viewer or a shell command.</p>
+<p>Write-time validation still matters. Reject markup in a display name and formula prefixes in an exported field. It reduces the number of payloads that reach storage. It does not protect data already stored, and it does not cover a second write path that bypasses the form. Fix the read contexts first; keep the write validation as a second layer.</p>
+<p>The platform overview is at <a href="https://www.hackbox.ai/">hackbox.ai</a>. Stored-field sweeps against live services run at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<h2>FAQ</h2>
+<p><strong>Does an escaped echo on the form mean the value is safe?</strong></p>
+<p>No. That echo is one read context. Find the other pages and jobs that read the same stored value.</p>
+<p><strong>Can input filtering at the write point stop second-order injection?</strong></p>
+<p>Not on its own. A filter that handles HTML does nothing for SQL, shell, or spreadsheet contexts. Encode at each read.</p>
+<p><strong>Is a payload that fires in a nightly report still in scope?</strong></p>
+<p>Yes. The trigger is delayed, not absent. Record the write and the job that reads it.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and systems that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p>
+</article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/second-order-injection-the-payload-waits.html">second-order injection: the payload waits for another request</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
