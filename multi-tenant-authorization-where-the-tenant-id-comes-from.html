@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>multi-tenant authorization: where the tenant id comes from</title>
+<meta name="description" content="A tenant id arrives in a URL, a token claim, or a database row. Permission checks the caller role. Tenant isolation checks which tenant owns the row.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article><p>An admin opened the invoice page for tenant 41. The URL carried tenant=42. The token checked out and the role was admin. The query returned tenant 42's invoices. Every access control on that request passed. The tenant id came from the caller's URL, and the server used it as a fact.</p>
+<p>That is a multi-tenant authorization failure. The request was well-formed and the caller held the admin role. The boundary broke at the point where a caller-supplied value became the tenant filter. A multi-tenant authorization defect carries an ordinary integer in the URL and an ordinary string in the token. The rule lives inside the application: which id belongs to which tenant, and who is allowed to set that id.</p>
+<p>A scanner looks for known shapes. A quote in a SQL string, a script tag in a field, a path with dot-dot segments. The tenant id in that URL is an ordinary integer. Nothing about it resembles a bug. The product spec holds the rule, and no pattern library has an entry for it.</p>
+<p>The test unit is the tenant id source crossed with the query boundary. Three sources carry the id in practice: a path or query parameter, a claim inside the signed token, and a foreign key on a database row. Each source has a distinct failure. Each failure needs a distinct test. A parameter is changed by typing. A claim is trusted until it is replaced. A foreign key is rewritten through an ordinary edit.</p>
+<h2>Three places the tenant id comes from</h2>
+<p>A path parameter puts the id in the URL. <code>/api/tenants/42/invoices</code> tells the server which tenant to read. The server parses 42 and filters on it. Any caller who can type a URL can change it. The role check still passes, because the caller holds the admin role somewhere.</p>
+<p>A token claim puts the id inside the signed token. The caller cannot edit a claim without breaking the signature. The claim still carries a value set at login, kept through a role change, and copied when a session was delegated. A caller who switched tenants keeps the old claim until the token is replaced.</p>
+<p>A foreign key puts the id on a row the caller can edit. A project row stores tenant_id. The caller updates the project name, and the update body includes tenant_id as well. The binding layer writes both fields. The project now belongs to another tenant, and the next read follows the new foreign key.</p>
+<p>These three sources sit in different layers. A control added at one layer leaves the other two exposed.</p>
+<table border='1' cellpadding='6'><tr><th>Source</th><th>Where the id sits</th><th>What the caller changes</th><th>Test that exposes it</th></tr><tr><td>Path parameter</td><td><code>/api/tenants/42/invoices</code></td><td>The number in the URL</td><td>Swap 42 for a tenant the caller does not belong to</td></tr><tr><td>Token claim</td><td>Signed <code>tenant_id</code> claim</td><td>The account's role or tenant</td><td>Reuse the old token after the account moves</td></tr><tr><td>Foreign key</td><td><code>tenant_id</code> column on an edited row</td><td>A field in the update body</td><td>Edit the row, then read it back</td></tr><tr><td>Query string</td><td><code>?tenant=42</code> filter</td><td>The filter value</td><td>Send another tenant's id with the same token</td></tr><tr><td>Delegated session</td><td>Token copied to a service account</td><td>The client holding the token</td><td>Call the same endpoint from the second client</td></tr></table>
+<p>Each row is one boundary. The same token works on all five.</p>
+<h2>Test the path parameter by changing the id</h2>
+<p>Take a request that works for the caller's own tenant. Change the id to a tenant the caller does not belong to. Keep the same token and the same role. Read the response body, the record count, and the timing.</p>
+<p>A 403 on the changed id means the server ties the path to a membership check. A 200 with another tenant's data means the path itself is the filter. A 404 with different timing than a missing id inside the caller's own tenant means the server queried the other tenant before deciding to hide the result.</p>
+<p>Enumerate ids in sequence. Record which ids return data and which return empty. A gap in the sequence often marks a tenant that exists without rows for that endpoint. Fill the gap through a different endpoint that lists users or settings.</p>
+<p>Run the same swap on every endpoint that carries an id in the path or query. Invoices, tickets, exports, attachments, audit logs. One handler with a membership check and twenty without it leaves the tenant boundary open in nineteen places.</p>
+<h2>Test the token claim after a role change</h2>
+<p>A signed claim earns trust from the signature. The value inside comes from a moment in the past. Test that moment.</p>
+<p>Log in as an admin of tenant 41. Record the token. Move the account to tenant 42 through the admin panel. Keep the old token. Call an endpoint that reads tenant-scoped data with the old token. The signature is valid and the claim still says 41.</p>
+<p>Delegate a session to a service account. Copy the token into a different client. Call the same endpoint. A service account that inherits the user's tenant claim reads the user's data.</p>
+<p>Issue a token for a user who belongs to two tenants. Read an endpoint that accepts a tenant id in the body. Send the second tenant's id with the first tenant's token. A server that filters only on the claim returns the first tenant's data. A server that trusts the body returns the second.</p>
+<p>The claim is a value the server signed, so the test focuses on when the value was set and what still trusts it. HackBox runs this check across role changes, delegations, and multi-tenant accounts in one sequence.</p>
+<h2>Test the foreign key through an allowed edit</h2>
+<p>Find a row the caller can edit that stores a tenant id. A project, a ticket, an address book entry, a saved filter. Read the update request and look for the tenant field in the body.</p>
+<p>Send an update with the tenant id changed to another tenant. Use the caller's own token. A server that binds the whole body writes the new foreign key. A server that binds only the fields the caller is allowed to change ignores it.</p>
+<p>Read the row back. Follow the row into a second endpoint that joins on tenant. A project that moved tenants gives the caller a view of data the caller had no permission to read a minute earlier.</p>
+<p>The edit itself passes validation. The tenant id is an integer, the project name is a string, and the signature is valid. The damage appears on the next read, in a different handler by a different developer.</p>
+<h2>Evidence that names the source and the boundary</h2>
+<p>A report that names one endpoint leaves the other endpoints open. The same tenant id reaches twenty handlers. A fix in one handler leaves nineteen.</p>
+<p>Name the source in the report. Write the exact parameter, claim, or column that carried the tenant id. Name the boundary that failed: the query that filtered on a caller-supplied value, the update that bound a foreign key, the read that trusted a stale claim.</p>
+<p>Show two requests and two states. The first request uses the caller's own tenant id and returns the caller's rows. The second request changes one value and returns another tenant's rows. Both requests carry the same token. That pair is the finding.</p>
+<p>The platform overview is at <a href="https://www.hackbox.ai/">hackbox.ai</a>. Tenant-scoped testing against live services runs at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<h2>Bind the tenant at the query</h2>
+<p>Derive the tenant id on the server. Read it from the session, resolve the membership, and pass the resolved value into the query. Ignore tenant ids in the path, the body, and the query string. A URL that names a tenant becomes a display preference with a membership check before it is honored.</p>
+<p>Bind the tenant on writes. Remove tenant id from every update form and every binding layer. Set the foreign key from the resolved session value at insert time. A caller who sends a tenant id in the body gets no change to the row's owner.</p>
+<p>Invalidate tokens on role and tenant changes. Store a version number with the session and check it on each request. A claim that was correct at login stops working the moment the account moves.</p>
+<p>Join on the resolved tenant in every query. A query that lists invoices, projects, or settings carries the tenant filter in the same statement that reads the rows. A filter applied after the read has already exposed the data to the process.</p>
+<p>Run one test per source. Change the path id, reuse a stale claim, and edit a foreign key. HackBox records those three cases as separate findings, each with the source and the boundary named in the report.</p>
+<h2>FAQ</h2>
+<p><strong>Does a valid token stop cross-tenant reads?</strong></p>
+<p>No. The signature proves the token was issued by the server. The claim inside was set at login and stays until the token is replaced.</p>
+<p><strong>Is this the same as broken access control?</strong></p>
+<p>An access control check answers one question: does the caller hold a role. Tenant isolation answers a second question: which rows that role sees. An admin of tenant 41 holds the admin role. That role stops at tenant 41.</p>
+<p><strong>Will a 404 hide the problem?</strong></p>
+<p>A 404 hides the response body. The query still ran against the other tenant's rows. Timing, counts, and error text often carry the difference.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and systems that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p></article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/multi-tenant-authorization-where-the-tenant-id-comes-from.html">multi-tenant authorization: where the tenant id comes from</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
