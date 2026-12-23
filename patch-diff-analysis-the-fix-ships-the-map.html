@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>patch diff analysis: the fix ships the map</title>
+<meta name="description" content="A security fix is a line-numbered description of the bug. The removed line is the entry point, the added check is the trigger, and comparing two releases does most of the work.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article><p>A router firmware update landed on a Tuesday. The release notes listed four items: improved logging, updated dependencies, a fix for malformed headers, a new default. One commit carried the third item. The diff touched nine lines, and eight of them were a test. The ninth changed <code>if (len &gt; 0)</code> to <code>if (len &gt; 0 &amp;&amp; len &lt;= 64)</code>.</p>
+<p>That one line tells a reader where to send the packet, what size to send, and which releases accept it. Nobody had to wait for an advisory. Patch diff analysis works from that comparison: put the fixed release next to the release before it, read what the patch changed, and rebuild the input that the old check let through.</p>
+<h2>Why the diff is the specification</h2>
+<p>A patch exists to stop one specific input. The developer had the crashing request open when writing the condition. The diff therefore records the boundary: which variable got checked, what value tripped it, which function was reached before the check. The removed line is the code path that used to accept the input. The added condition names the constraint that was missing.</p>
+<p>A test case in the same commit makes the job easier. A new unit test for a header longer than 64 bytes builds the malformed input with the project's own helpers. That test is a proof-of-concept skeleton with the assertions already written.</p>
+<p>The test unit for patch diff analysis is the diff line crossed with the reachable path and the version coverage. The diff line supplies the entry point. Reachability answers whether an unauthenticated or low-privilege caller can get a value to that line. Version coverage answers which shipped releases lack the check.</p>
+<h2>Picking security fixes out of the commit log</h2>
+<p>Most security commits skip the word. Read the signals.</p>
+<p>- A patch release that contains one or two commits on top of a feature release.</p>
+<p>- Release notes with malformed, edge case, validate, overflow, crash, or the name of a parser.</p>
+<p>- A commit that adds a bounds check, an encoding call, or a branch returning 401 or 403.</p>
+<p>- A test file changed in the same commit as source code.</p>
+<p>- A terse commit message, such as fix, dated late at night or hours before the release was tagged.</p>
+<p>- An issue number that was closed without public details.</p>
+<p>That last item matters. Maintainers often link a private issue or ship a patch release with no notes. The commit queue stays public, and continuous integration logs print the test names.</p>
+<p>The gap between the commit and the advisory runs from days to months. A vendor tags the release on a schedule, then waits for customers to update before publishing details. Anyone watching the release feed reads the diff on tag day. Nothing illegal happens there; the code is public and the fix was deployed. The window exists because patches describe themselves.</p>
+<table border='1' cellpadding='6'><tr><th>Patch shape</th><th>What it exposes</th><th>Where to look in the diff</th><th>What to record</th></tr><tr><td>Added length or bounds check</td><td>Off-by-one or overflow at the boundary</td><td>The comparison operator and the constant</td><td>The value that crosses the new limit</td></tr><tr><td>New encode or escape call</td><td>An unescaped value reaching a sink</td><td>The argument passed to the encoder</td><td>Characters the old line accepted</td></tr><tr><td>Changed type cast</td><td>Truncation or sign change</td><td>The source type before the cast</td><td>A value that survives the old cast</td></tr><tr><td>New branch returning 401 or 403</td><td>A missing authorization check</td><td>The condition guarding that branch</td><td>The request that skipped the check before</td></tr><tr><td>Reordered cleanup or lock</td><td>Use-after-free or a race window</td><td>The moved call and the code that runs between</td><td>A request pair whose execution overlaps</td></tr></table>
+<p>Each row points at one line. Read that line in the release before the fix to see what the code accepted the day before.</p>
+<h2>Three steps from diff to finding</h2>
+<p>Step one: find the introduced version. Run git blame on the removed line, then check the tag dates. A check added in 2023 exists in every release from then on; a check added last week narrows the field to recent versions. This step decides who is exposed and gives the version range for the report.</p>
+<p>Step two: reach the branch. The patched line sits inside a handler, a parser, a middleware, or a background job. Trace it from an external entry point: a header, a query parameter, an uploaded file, a webhook body. For a memory bug, the entry may be a length field inside a binary format. For an authorization fix, the entry is the endpoint the new branch guards. Write down the request as the server receives it; that request is the test case.</p>
+<p>Step three: compare behavior across versions. Send the same request to a fixed build and an unfixed build. The fixed build rejects it, or handles it without the crash. The unfixed build accepts it. Capture the status code, the response body, the timing, and the process state (crash log or memory error) on both. A diff alone is a hypothesis. The pair of responses is the finding. Keep a third run against the release before the feature landed when you want to show when the flaw began.</p>
+<p>When the target ships as a container image, check the image digest against the fixed tag. A rebuilt image keeps the old binary unless the vendor rebuilt it, and the version string in the response often stays the same across both builds. Compare digests from the registry and record both.</p>
+<h2>What goes into the report</h2>
+<p>Lead with the version range: the last affected release, the first fixed release, and the commit hash. Then the request that reaches the branch, with the byte or field that crosses the new limit. Then the evidence pair: the unfixed build response next to the fixed build response. Quote the two diff lines that changed the behavior, so a reader can confirm the mechanism in under a minute.</p>
+<p>HackBox keeps the diff hunk, the request, and both responses in the same finding record, so a reviewer can replay the comparison against a later release.</p>
+<p>Leave patches that change nothing readable out of the report. A dependency bump or a new config default reads as noise. A report full of those buries the one diff that matters.</p>
+<h2>Working backward from the fix</h2>
+<p>Patch diff analysis fits inside a retest loop. When a vendor ships a security release, run the diff through these three steps before reading the advisory. The vulnerable branch often comes into view before the advisory is published. When the advisory arrives, use it to check whether the range and the trigger match your notes.</p>
+<p>The same loop runs on your own code. On the day a fix merges, pull the diff, write the request that would have passed the old check, and add it to the regression suite. A fix without that request is a fix nobody has tested.</p>
+<p>HackBox runs this review against each release it tests and attaches the request and both responses to the finding. The platform overview is at <a href="https://www.hackbox.ai/">hackbox.ai</a>. Continuous verification against live targets runs at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<h2>FAQ</h2>
+<p><strong>Does a diff without a CVE deserve attention?</strong></p>
+<p>Yes. Most fixes ship with no advisory; the commit lands in the release branch next to its test. A silent bounds check in a patch release is a stronger signal than a CVE banner, because nobody has published an exploit for it yet.</p>
+<p><strong>Do I need a zero-day to do this analysis?</strong></p>
+<p>No. The public diff already shows the boundary. What you build is the request the old check accepted, tested on a version you have permission to run.</p>
+<p><strong>Can this work on closed-source products?</strong></p>
+<p>Sometimes. Compare behavior between two builds and look for the input that the newer build rejects. A binary diff narrows the field when the vendor leaves symbols in place.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and AI agents that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p></article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/patch-diff-analysis-the-fix-ships-the-map.html">patch diff analysis: the fix ships the map</a></li>
+<li><a href="/security-notes/ai-agent-permissions-the-agent-runs-with-your-token.html">AI agent permissions: the agent runs with your token</a></li>
+<li><a href="/security-notes/multi-tenant-authorization-where-the-tenant-id-comes-from.html">multi-tenant authorization: where the tenant id comes from</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
