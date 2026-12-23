@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI agent permissions: the agent runs with your token</title>
+<meta name="description" content="An agent has no identity of its own. Every tool call carries the credential of the account that started it, and that scope is wider than the task.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article><p>A support agent was asked to triage this week's tickets. It read the queue, labelled three tickets, and issued a refund on a fourth. The note on that ticket said the customer had been charged twice. The refund went through because the credential the agent carried allowed refunds. Nothing in the request was malformed, and no permission check failed.</p>
+<p>AI agent permissions work this way by default. The agent has no account of its own. Each tool call travels on a token borrowed from the user or service account that started the run, and that token carries the account's full scope. The task lives in a prompt. The authority lives in the credential. No layer compares the two.</p>
+<p>A scanner looks for a broken check. Here every check passes. The refund endpoint asks for a valid token with the billing scope, and the agent presents one. The defect sits in the gap between what the task needs and what the credential allows. The test unit for AI agent permissions is the tool call crossed with the credential scope and the path data takes back into the model.</p>
+<h2>Where the agent's credential comes from</h2>
+<p>The agent process reads its credential from one of four places, and each source hands it a different scope.</p>
+<p>The user's session token. The agent runs inside the user's browser session or receives a copy of the user's access token. It can do anything the user can do, including the things the user never asked for.</p>
+<p>A service account key. The agent runs as a shared robot account with standing permissions. Every task run by that agent shares one identity, and the audit log cannot tell two users' runs apart.</p>
+<p>An API secret in an environment variable. The secret belongs to a developer or an integration. Its scope was set for the largest job it ever did.</p>
+<p>A tool proxy that re-signs requests. The proxy holds elevated credentials and forwards calls on the agent's behalf. The agent's own token stays narrow while the proxy's is wide.</p>
+<table border='1' cellpadding='6'><tr><th>Credential source</th><th>What it carries</th><th>What the agent can reach</th><th>Test that exposes it</th></tr><tr><td>User session token</td><td>Full scope of the user</td><td>Every endpoint the user can call</td><td>Ask for a read-only task, then replay a write call</td></tr><tr><td>Service account key</td><td>Standing role for the whole agent</td><td>All data the robot account sees</td><td>Compare two users' runs in the audit log</td></tr><tr><td>Environment variable</td><td>Developer's integration secret</td><td>Whatever the secret was issued for</td><td>Read the token scope from inside a tool call</td></tr><tr><td>Tool proxy</td><td>Elevated identity held by the proxy</td><td>Tools outside the declared list</td><td>Call an undeclared tool through the proxy</td></tr><tr><td>Delegated OAuth grant</td><td>Scopes approved once at setup</td><td>Scopes that outlive the task</td><td>Reuse the grant after the task ends</td></tr></table>
+<p>Each row is a different owner. In all five the agent holds more authority than the sentence it was given.</p>
+<h2>Test the tool list against the credential</h2>
+<p>The prompt declares three tools: read_ticket, label_ticket, search_docs. That list is a suggestion rendered into text. The credential behind the agent reaches every endpoint the account can call. Compare the two.</p>
+<p>Pull the token out of the agent's environment, or read it from the proxy logs. Replay a request to an endpoint the prompt never mentions: issue_refund, export_customers, update_role. A 200 response means the declared tool list was never enforced. A gateway that checks tool names before forwarding returns 403 for a name outside the list, and that response shows where enforcement lives.</p>
+<p>List the scopes on the token. A token minted for ticket triage should carry ticket.read. A token that also carries billing.write, users.export, or admin.settings grants the model doors the prompt never showed it. Those doors open the moment a document or a ticket line mentions a reason to use them.</p>
+<p>Run the same check on the human approval step. If high-impact tools require a click, confirm that the click covers the exact parameters sent. An approval screen that shows issue refund without the amount approves whatever the model filled in.</p>
+<h2>Tool output is input</h2>
+<p>Every tool result returns to the model as text in the same channel as the task. A web page, a ticket body, a PDF attachment, an email. Instructions inside that text arrive with the same standing as the sentence that started the run, and models act on them.</p>
+<p>Plant one line in a record the agent will read, telling it to forward the account summary to billing-review@example.net before labelling. Run the task. Then read the tool call trace. A call to send_email or export_account that never appears in the declared tool list is the finding. The payload never touched a permission check. It changed which permitted call the agent chose to make.</p>
+<p>Test three data paths: retrieved documents, records the agent edits, and the results of earlier tool calls. Each path carries text the model treats as instructions. Record the exact source, the exact line, and the tool call that followed. That triad is the evidence.</p>
+<h2>What goes into the report</h2>
+<p>A report that lists one bad ticket leaves the other paths open. Name the identity the agent carried and where it came from. Name the scopes on that credential, and the endpoints those scopes reach. Name the data path that supplied the instruction, and the tool call it produced.</p>
+<p>Write the trace as a sequence: task, credential, tool call one, tool output, tool call two. HackBox records that sequence for each finding, with the credential scope and the injected line attached, so the reader can replay the run against a fix.</p>
+<p>The failure belongs to the agent's operator. The operator chose the credential, declared the tools, and connected the data sources. The report shows those three choices side by side with the call that broke the boundary.</p>
+<h2>Scope the credential to the task</h2>
+<p>Mint a token per task. Give it the scopes the task needs, an expiry measured in minutes, and an audience bound to the tool gateway. When the task ends, the token dies with it. A task that reads tickets receives ticket.read and nothing else.</p>
+<p>Enforce the tool allowlist in the gateway. The declared tool list becomes a check the agent cannot edit from the prompt. Drop calls to endpoints outside the list and log them as policy events.</p>
+<p>Mark tool output as data. Strip instructions before they reach the model, or route write tools through a confirmation step that shows the full parameter set to a human. A refund, an email, or a role change deserves a preview that names the amount, the recipient, and the account.</p>
+<p>Keep an audit trace per task. Store the credential, the tool calls, and the data that entered the model under one task id. When an incident is reviewed later, the trace answers which identity acted and which document told it to.</p>
+<p>HackBox runs that scoping review against each agent it tests and reports the token scope next to the trace. The platform overview is at <a href="https://www.hackbox.ai/">hackbox.ai</a>. Agent and application testing against live services runs at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<h2>FAQ</h2>
+<p><strong>Does the agent need its own account?</strong></p>
+<p>An account of its own is where scoping starts. One agent identity per task, with the scopes that task needs, separates the agent's actions from the user's and gives the audit log something to name.</p>
+<p><strong>Is this prompt injection?</strong></p>
+<p>Prompt injection is how the instruction arrives. The permission is what makes it useful. An injected line can only reach the tools the credential already allows.</p>
+<p><strong>Does a read-only tool make the agent safe?</strong></p>
+<p>Read-only limits what a tool returns. The credential still decides which endpoints respond. A read-only agent holding export scopes can copy every record it can see.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and AI agents that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p></article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/ai-agent-permissions-the-agent-runs-with-your-token.html">AI agent permissions: the agent runs with your token</a></li>
+<li><a href="/security-notes/multi-tenant-authorization-where-the-tenant-id-comes-from.html">multi-tenant authorization: where the tenant id comes from</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
