@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Retest validation: three drifts that flip the verdict</title>
+<meta name="description" content="A retest compares two runs, and three things move in between: the target, the data and the assertion. Any one of them turns a pass or a fail into a wrong call.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article><p>A support platform closed an access-control finding in March. The request went out as a low-privilege user and read another team's ticket. The fix shipped, the retest returned 403, and the ticket moved to fixed. In June the same request, byte for byte, returned 200 with the ticket body.</p>
+<p>The fix had not been rolled back. The patch had reached three of the four application nodes behind the load balancer. The March retest hit a patched node; the June replay hit one still on the old build. Both runs executed correctly. Both readings of a single sample were wrong.</p>
+<p>Retest validation covers that gap. A retest repeats a request and reads the answer from the new run. Two runs sit side by side, and three things move between them: the target, the data, the assertion. Freeze a snapshot of each and record it beside the response, and the verdict becomes a measurement. The unit under test combines drift source, baseline snapshot and assertion anchor.</p>
+<h2>What a retest compares</h2>
+<p>A finding that survives review carries four items: the request, the target, the data, the expected response. A retest repeats all four. One of them is the thing under test. The other three have to stay fixed, or the new answer describes a different experiment.</p>
+<p>Most retests assume the other three held. They rarely do. Between a report and its retest, a typical target picks up a patch release, a config change, a new node, a fresh data seed, and an edited test script. A ticket closed 30 days later compares answers from two different systems.</p>
+<p>Three verdicts cover the outcome: confirmed, fixed, drifted. Drifted means the comparison cannot answer the original question. A team that records only the first two files drift as a result. Every retest package starts with the same form, and the snapshot fields on it decide which verdict the run can reach.</p>
+<h2>Environment drift: a different build answers</h2>
+<p>The first drift lives in the target. Version strings rarely identify a deployment. Container images get rebuilt under the same tag; the digest changes and the version endpoint still prints 2.14.3. Behind a load balancer one node runs the fixed build and another runs the previous one. A retest sends one request, lands on one node, and reports what that node did.</p>
+<p>Configuration counts as environment. A feature flag switched on in staging, a WAF rule added after the report, a changed session timeout, an auth provider migration, a different TLS terminator. Each one alters the response without touching the code under test.</p>
+<p>Network position matters too. The 403 may have come from a proxy. Retest from another source IP or through another region and the proxy rule stops matching.</p>
+<p>Pin the environment with the image digest for each node, the config hash, the endpoint list, and the id of the node that answered. When the pool serves more than one build, send the request to each node and record which one returned what. The node id belongs in the response notes next to the status code.</p>
+<h2>Data drift: the record changed under the request</h2>
+<p>The second drift sits in the data the request operates on. Access-control findings depend on who owns what. Re-run the request a month later and the fixture account may have been promoted, the object deleted, or the tenant merged. A deleted record returns 404, which plenty of scripts count as fixed.</p>
+<p>Tokens and sessions drift on their own. A captured JWT carries a role claim and an expiry. Replaying that token after its claims changed tests the old claims against the new backend. A fresh login issues new claims and tests a different request.</p>
+<p>Pin the data with the object id, its owner, its status, the account's roles and tenant at run time, the token claims, and the seed timestamp. Rebuild the fixture from a script before each run, store the checksum, and send the request while the record still matches the state the finding names.</p>
+<h2>Assertion drift: the test was edited too</h2>
+<p>The third drift sits in the check. A test that started as <code>status == 403 and error == forbidden</code> becomes <code>status in (401, 403)</code> after a refactor, then <code>status != 200</code>. Each edit widens what counts as fixed. Two releases later the script passes on a 500 from a crashed handler.</p>
+<p>Human judgment drifts with it. The reviewer knows the ticket is old, expects closure, and reads a generic 403 as confirmation. The expected value lives in a document or in someone's memory.</p>
+<p>Pin the assertion with the test file hash, the expected status and body fields, and a negative control. The control sends the request with the owner's own token and must return 200. A blanket 403 from a broken deployment then fails the check.</p>
+<table border='1' cellpadding='6'><tr><th>Drift source</th><th>How it shows up in the retest</th><th>False verdict it produces</th><th>What to freeze before the run</th></tr><tr><td>Build behind the endpoint</td><td>Patch reaches part of the node pool; same version string; rebuilt image</td><td>Pass on a patched node, fail on an old one</td><td>Image digest per node, config hash, node id</td></tr><tr><td>Configuration or proxy rule</td><td>WAF rule, feature flag or proxy added between runs</td><td>403 read as fixed</td><td>Flag states, proxy rules, source IP</td></tr><tr><td>Fixture record</td><td>Owner, role, tenant or soft-delete changed</td><td>404 read as fixed, or a new 403 read as a new gap</td><td>Object id, owner, status, seed script</td></tr><tr><td>Token and claims</td><td>Role claim changed, token expired, new login</td><td>Old rights tested against new roles</td><td>Claims JSON, issue and expiry time</td></tr><tr><td>Edited assertion</td><td>Cheaper matcher, wider status set, missing control</td><td>Broken deploy passes as fixed</td><td>Test file hash, expected body fields, control request</td></tr></table>
+<p>Each row maps to one field on the retest form. A run with an empty field produces a verdict nobody can defend.</p>
+<h2>Running a retest that holds</h2>
+<p>Freeze the snapshots first. The retest package is the request as raw bytes, the target digest and config hash with node ids, the fixture and claims JSON, the assertion file hash, and the expected response.</p>
+<p>Send the control next. The owner's own token must return 200 on the same record. A retest without that control reads any 403 as a fix, including one caused by a dead database.</p>
+<p>Sample the pool. Repeat the request across nodes or instances. When two nodes disagree, keep both answers; the finding stays open on the old build and the report names the node ids.</p>
+<p>Compare against the baseline. Write a verdict only when the snapshot matches the one taken at report time. When the digest, config, roles or test hash differ, mark the run drifted and schedule the retest on a matching state. When no matching state exists any more, say so on the ticket.</p>
+<p>HackBox schedules retests against open findings and stores the request, the three snapshots and each response in one record, so a reviewer can replay the comparison later and see the state behind every verdict. The platform overview is at <a href="https://www.hackbox.ai/">hackbox.ai</a>, and continuous verification against live targets runs at <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a>.</p>
+<h2>FAQ</h2>
+<p><strong>How often should a finding be retested?</strong></p>
+<p>On every release that touches the affected component, and on a fixed calendar schedule between releases. A finding without a retest in 90 days is history, and the drift checks above are the only thing that keeps a late retest honest.</p>
+<p><strong>What goes on the report when a retest returns drifted?</strong></p>
+<p>The snapshots that moved, the field that differs from the baseline, and the next run date. The status stays open. A drifted run answers nothing, so it gets no column in the remediation tracker beyond a pending flag.</p>
+<p><strong>Does retest validation apply to scanner findings?</strong></p>
+<p>Yes. A scanner hit retested without a frozen fixture is a guess with a timestamp. The same three snapshots apply, and the scanner's original request goes into the package as the baseline bytes.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and AI agents that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p></article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/retest-validation-three-drifts-that-flip-the-verdict.html">Retest validation: three drifts that flip the verdict</a></li>
+<li><a href="/security-notes/patch-diff-analysis-the-fix-ships-the-map.html">patch diff analysis: the fix ships the map</a></li>
+<li><a href="/security-notes/ai-agent-permissions-the-agent-runs-with-your-token.html">AI agent permissions: the agent runs with your token</a></li>
+<li><a href="/security-notes/multi-tenant-authorization-where-the-tenant-id-comes-from.html">multi-tenant authorization: where the tenant id comes from</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
