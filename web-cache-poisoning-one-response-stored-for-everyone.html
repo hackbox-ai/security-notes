@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web cache poisoning: one response stored for everyone</title>
+<meta name="description" content="Web cache poisoning breaks the cache's decision about which response belongs to which request. A cache key covers only part of the request; one request can decide the page everyone else receives.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article><p>A travel booking site served its homepage through a CDN with a six-hour edge TTL. A tester sent one request to <code>/</code> with <code>X-Forwarded-Host: assets.example-test.net</code>. The origin built absolute asset URLs from that header, so the HTML asked the browser to load the main script from the test host. The CDN stored the 200 under the ordinary homepage key, and for six hours visitors in that region got a page pulling JavaScript from a domain the site did not control. No account was touched, and the request passed every check on its own.</p>
+<p>Web cache poisoning does not bend the application's logic. It bends the cache's answer to one question: which response belongs to which request. The cache derives a key from part of the request, stores the response under that key, and hands the copy to later requests whose key matches. An input that changes the response without appearing in the key is unkeyed, and one request from one client settles what every later client in that location downloads. Testing fixes three variables: the unkeyed input, the cache key it bypasses, and a hit showing a clean client received the stored copy. A reflection in the tester's own response proves none of the three.</p>
+<h2>Three things a cache poisoning test pins down</h2>
+<p>The unkeyed input is whatever the origin reads and the cache key leaves out: a request header the CDN forwards but never keys on, a cookie missing from <code>Vary</code>, a query parameter the key strips during normalization, the body of a GET, or the HTTP method where the framework honors an override. Each candidate stays a candidate until a stored copy is observed.</p>
+<p>The cache key is the tuple the layer uses to match a stored response. RFC 9111 leaves it to the implementation: usually host, path, a subset of query parameters and whatever <code>Vary</code> adds, with each CDN normalizing case, percent-encoding and parameter order by its own rules. The test writes the key down from the provider's documentation, then checks each part against what the origin routes on.</p>
+<p>The hit turns it into a finding. Seeing the marker in your own response only proves the origin reflected input. The flaw exists when a second client, with no cookies and from another address, sends the same key and receives the stored page carrying your marker, with headers showing it came from cache. The TTL bounds who was served and for how long.</p>
+<h2>What the cache key leaves out</h2>
+<p>A layer in front of the origin matches only the requests it can identify, and each layer draws that line differently. CDNs usually keep the scheme, host, path and some query parameters; the rest is forwarded without being recorded. The origin sees the full request and often builds page sections from headers a proxy added: <code>X-Forwarded-Host</code> for canonical and asset links, <code>X-Forwarded-Scheme</code> for redirects, <code>X-Original-URL</code> for routing. When those alter the HTML and the key ignores them, one request controls the stored page.</p>
+<p>The key is narrower than the request in less obvious ways. A cache may key on a whitelist of query parameters and drop the rest while the origin reads all of them. It may ignore which method carried the request, or ignore a body sent with a GET. Each hop also normalizes paths: collapsing <code>//</code>, decoding <code>%2f</code>, stripping a trailing dot or a parameter after a semicolon. Where two hops normalize differently, one URL means two things and a response stored for the first is served for the second.</p>
+<p>The mirror image is cache deception: the attacker gets the cache to store someone else's private page, then reads it. The lure is a link to a personal URL dressed as a static file, such as <code>/account/settings.css</code>. The origin routes it with the session cookie and returns the settings page; a cache rule that stores every 200 under a <code>.css</code> path keeps a copy the attacker fetches without a session.</p>
+<h2>Ways the stored copy is made</h2>
+<p>Unkeyed header reflection is the most common shape. The origin echoes a header into a link, a meta tag, a redirect or an error message, the cache ignores that header, and the next visitor receives the echo. A lookalike host inside a script tag amounts to stored XSS, and the victim only has to load the page.</p>
+<p>A fat GET carries a body on a GET request. Some frameworks and gateways read that body and let it override parameters; caches generally key GETs without checking the body. The response is stored as an ordinary GET, and the stored version keeps the body's effect.</p>
+<p>Parameter cloaking survives in smaller pieces. A CDN key may treat <code>utm_source</code> as a cache-busting parameter and drop it while the origin also reads it. Duplicate or reordered parameters, semicolons inside the query and encoded separators can make the cache and the origin pick different values from the same string.</p>
+<p>A normalization mismatch between key and origin is the quietest form. One side treats <code>/a</code> and <code>/a/</code>, or <code>/a?x=1&amp;y=2</code> and <code>/a?y=2&amp;x=1</code>, as the same; the other makes the opposite choice. The cache then serves the stored copy across that seam.</p>
+<table border='1' cellpadding='6'><tr><th>Shape</th><th>What the cache ignores</th><th>What gets stored</th><th>Evidence that counts</th><th>Common wrong call</th></tr><tr><td>Unkeyed header</td><td>the header is in neither the key nor Vary</td><td>HTML, redirect or script URL pointing at a test host</td><td>a clean client gets the stored copy, marker and Age header included</td><td>your own 200 showing the reflected header, recorded as a bug</td></tr><tr><td>Fat GET</td><td>the request body</td><td>a response that reflects a parameter from the body</td><td>a plain GET from a second client returns the same cached response</td><td>the parameter echoed in your own response, marked clean</td></tr><tr><td>Parameter cloaking</td><td>query parameters outside the key</td><td>a variant built from the hidden parameter</td><td>a request without that parameter gets the stored variant</td><td>the origin ignoring the parameter, called immune</td></tr><tr><td>Normalization mismatch</td><td>that path or query variants are equivalent</td><td>one variant's response served under the other</td><td>key B returns the response stored for key A</td><td>an origin redirect, called safe</td></tr><tr><td>Cache deception</td><td>the session cookie</td><td>another user's private page under a static-looking path</td><td>your canary's private marker shows up in a cookie-less fetch</td><td>filed as a harmless self-XSS</td></tr></table>
+<h2>What counts as evidence</h2>
+<p>A reflection is a lead. The confirmation step is a second fetch: another client, no cookies, same key, inside the TTL. That response has to carry the marker only the first request planted, and headers such as <code>Age</code> or <code>X-Cache: HIT</code> have to show it came from the edge, not the origin. Record both timestamps, the TTL, and what a purge would remove.</p>
+<p>On an authenticated page the proof uses a canary account. The tester's own session loads the personal URL, then a cookieless request fetches the static-looking path and returns the canary's name or email. That is cache deception, kept inside the written test window with data that belongs to the engagement.</p>
+<p>A poisoned response only you can see settles nothing. Some CDNs partition the cache by region or ASN, some pin a variant to a single POP, some bypass the cache whenever a cookie is present. The finding names the partition the clean client sat in, since a spoofed local result may not travel.</p>
+<h2>Where the next cache sits</h2>
+<p>CDNs, reverse-proxy caches such as Varnish and nginx, API gateway response caches and framework data caches each hold their own key and TTL. A framework cache keyed on path alone, in front of an app that routes on a header, repeats the flaw at smaller scale. Tokenised URLs, region routers and device detection add key components the CDN and the origin read differently.</p>
+<p>HackBox maps each caching layer in front of a target, enumerates the inputs the origin consumes, and compares them against the key the layer actually honors. A confirmed hit comes from a second clean client inside the TTL, with headers, timestamps and the cache partition attached. Platform overview at <a href="https://www.hackbox.ai/">hackbox.ai</a>; continuous verification on live targets at <a href="https://wormhole.hackbox.ai/">wormhole.hackbox.ai</a>.</p>
+<p>The lasting fix puts the cache key and the routing key in one place: either the cache keys on every header the origin reads, or the origin stops reading headers the cache ignores. A purge clears one entry; the seam stays open until both keys agree.</p>
+<h2>FAQ</h2>
+<p><strong>Does HTTPS stop web cache poisoning?</strong></p>
+<p>HTTPS protects the link between client and cache. The page is assembled at the edge and served over TLS to everyone, carrying whatever the first request planted.</p>
+<p>**Does Vary: * or a no-store rule settle it?**</p>
+<p>Only on the responses that carry the rule. One route's policy does not cover the next route, and a Vary the CDN ignores has no effect. The finding closes when the cache key covers every input the origin reads, or the response is never stored.</p>
+<p><strong>Why does it never reproduce on staging?</strong></p>
+<p>Staging often has no CDN, or the cache is switched off for test hosts. A pre-production copy with the same cache key and TTL reproduces the hit.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and AI agents that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p></article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/web-cache-poisoning-one-response-stored-for-everyone.html">Web cache poisoning: one response stored for everyone</a></li>
+<li><a href="/security-notes/http-request-smuggling-two-parsers-one-connection.html">HTTP request smuggling: two parsers, one connection</a></li>
+<li><a href="/security-notes/ssrf-the-caller-picks-where-your-server-connects.html">SSRF: the caller picks where your server connects</a></li>
+<li><a href="/security-notes/retest-validation-three-drifts-that-flip-the-verdict.html">Retest validation: three drifts that flip the verdict</a></li>
+<li><a href="/security-notes/patch-diff-analysis-the-fix-ships-the-map.html">patch diff analysis: the fix ships the map</a></li>
+<li><a href="/security-notes/ai-agent-permissions-the-agent-runs-with-your-token.html">AI agent permissions: the agent runs with your token</a></li>
+<li><a href="/security-notes/multi-tenant-authorization-where-the-tenant-id-comes-from.html">multi-tenant authorization: where the tenant id comes from</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
