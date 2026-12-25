@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTTP request smuggling: two parsers, one connection</title>
+<meta name="description" content="HTTP request smuggling lives between two parsers that share one connection and disagree about where a message ends. Leftover bytes stay on the socket and become the next request.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article><p>An invoicing platform ran behind a CDN that terminated TLS and forwarded HTTP/1.1 to a Java service. A customer saw another company's invoice list on a dashboard refresh. The CDN log showed one valid session, and every request passed authorization. The backend log showed one extra <code>GET /invoices</code> line with no matching session cookie. It had come out of the body of the previous request on the same keep-alive connection.</p>
+<p>HTTP request smuggling starts with two parsers reading one byte stream. The client sent <code>Transfer-Encoding: chunked</code> beside a <code>Content-Length</code> header. The CDN sized the body with the length value. The Java service read the chunked body, finished early, and parsed the remaining bytes as the next request. It ran that request under the connection's identity. Each request here was syntactically valid and passed auth at some layer. The flaw sits in the seam between two parsers sharing one TCP connection that disagree about where message one ends. Testing for it fixes three variables: the parser pair, the class of boundary disagreement, and connection reuse. A finding that records a payload and a 400 response leaves all three blank.</p>
+<h2>Three things a request smuggling test pins down</h2>
+<p>The parser pair is the front-end hop and the back-end hop reading the same connection: a CDN, reverse proxy, load balancer, WAF or API gateway in front, an application server, sidecar or serverless adapter behind. A four-hop chain holds three adjacent pairs, each its own test. The finding names both parsers and their versions, since a proxy upgrade changes which side wins an ambiguous header.</p>
+<p>The boundary disagreement is the rule mismatch at the end of a message. Both sides read the same headers and reach different offsets for the body end. The test records the class: which framing header wins, treatment of duplicate headers, chunk syntax, or an HTTP/2 to HTTP/1.1 translation.</p>
+<p>Connection reuse turns a disagreement into a finding. Leftover bytes become a second request only when the back end keeps the socket open and reads again. Fresh connections per request keep the mismatch invisible; keep-alive, pooled front-end connections and HTTP/2 streams expose it. Pooled connections widen the blast radius, since the next request on that socket belongs to another user.</p>
+<h2>One stream, two parsers</h2>
+<p>HTTP/1.1 on a persistent connection has no length prefix for messages. Each message announces its end through headers: CRLF CRLF closes the header block, and Content-Length or chunked Transfer-Encoding gives the body length. The parser computes the boundary and scans for the next request at that offset. Two parsers that pick different offsets stay inside their own specs and read one byte sequence as two message streams.</p>
+<p>Every hop decides where headers end, with obsolete line folding and whitespace around the colon shifting the count. It decides which framing header wins when both exist, and how generous the reader is about malformed chunks, duplicate Transfer-Encoding headers, unknown codings like xchunked, and casing. Front ends also rewrite: they add X-Forwarded-For, strip hop-by-hop headers, normalize the path, and forward raw bytes or a re-serialized request. Re-serialization drops one header and keeps another, so the back end reads a request the client never wrote.</p>
+<p>HTTP/2 adds a second seam. A gateway that terminates h2 and speaks h1 to the back end translates a header list into a request line and headers. A header value carrying CRLF or a hidden Content-Length in the translated form creates a boundary the h2 front end never saw. The front end counts streams; the back end counts HTTP/1.1 messages. TLS sits below all of it, and both hops decrypt and parse independently.</p>
+<h2>Ways the boundary splits</h2>
+<p>Framing disagreements sort into a few shapes, each with its own probe.</p>
+<p>In CL.TE the front end sizes the body by Content-Length and the back end honors Transfer-Encoding: chunked. The chunked body ends early, and the bytes the front end counted as body stay on the socket for the back end to read as a new request line.</p>
+<p>In TE.CL the front end honors chunked and the back end uses Content-Length. The back end stops at its stated length and reads the rest of the chunk as a fresh message with a method and path the tester chose.</p>
+<p>TE.TE appears when both sides honor Transfer-Encoding in principle and one can be pushed to ignore it: a second header with a different coding, a space before the colon, unusual case, a duplicate listing chunked twice. The side that ignores the header falls back to Content-Length.</p>
+<p>An h2 to h1 downgrade turns header values into a message prefix. A gateway copying a CRLF-bearing value into the backend header block hands the back end a request it built itself.</p>
+<p>Pooled front-end connections turn any of these into response queue poisoning. The back end answers two requests for one client request; the first goes to the caller, the second stays queued for the next request the front end sends on that socket.</p>
+<table border='1' cellpadding='6'><tr><th>Parser pair</th><th>Rule each side follows</th><th>What the leftover becomes</th><th>Evidence that counts</th><th>Common wrong call</th></tr><tr><td>CL.TE</td><td>Front end counts Content-Length, back end honors chunked</td><td>Prefix of the next request on the backend socket</td><td>Backend log records the extra line, or your connection gets a response for a path you never requested</td><td>A 400 from one hop recorded as blocked</td></tr><tr><td>TE.CL</td><td>Front end honors chunked, back end counts Content-Length</td><td>Remainder of the chunk parsed as a fresh request</td><td>Your connection gets the body of the path carried in the chunk</td><td>Chunked request accepted, marked clean</td></tr><tr><td>TE.TE</td><td>Both sides accept TE, one is nudged to ignore it</td><td>Framing rule falls back to Content-Length</td><td>Backend access log shows a request absent from the front-end log</td><td>Header filters present, marked immune</td></tr><tr><td>h2 to h1 downgrade</td><td>h2 front end translates, h1 back end parses</td><td>CRLF in a header value opens a new message</td><td>Backend reads two requests where the front end forwarded one</td><td>HTTP/2 enabled, marked out of scope</td></tr><tr><td>Pooled keep-alive</td><td>Any of the above on a shared socket</td><td>A queued response for a later user</td><td>Canary account gets another account's response to its own request</td><td>Only reflected responses tested</td></tr></table>
+<h2>What counts as evidence</h2>
+<p>A timing gap is a lead. A pending chunk read, a proxy retry and a pool reset all add latency, and none proves a second request was parsed.</p>
+<p>The confirmation test rests on a marker on your own connection. Send a first request whose framing leaves bytes on the socket, then a second request on the same connection. If the second response belongs to a path you never asked for, the back end parsed the leftover bytes as a request. Use a harmless path and your own canary account. A cross-user test needs a written window and a second canary account, because the poisoned connection carries other users' traffic.</p>
+<p>A log closes the case. The back end records a request line absent from the front-end access log, with timestamp, peer address and path. On an endpoint that makes outbound calls, a smuggled request pulling a URL you control logs the application subnet as source IP at your listener.</p>
+<p>The report keeps the parser pair, boundary header bytes in hex, which side used which rule, the reused connection id or timing proof, and a rerun on a fresh connection. Without the second request or the mismatched response, the entry reads unverified, with the log line that would settle it.</p>
+<h2>Where the next parser hop lands</h2>
+<p>API gateways, service mesh sidecars, WAFs and serverless adapters each add a parser hop and a rewrite rule. A gateway terminating TLS and converting h2 to h1 for the back end adds the downgrade seam by itself. Upgrades move behavior: one proxy release rejects duplicate Content-Length headers, the next accepts the first and forwards the second.</p>
+<p>HackBox maps every parser hop between client and application, sends matched probes to each adjacent pair, and records which side cut the message where through the second request or response it produces. Raw offsets stay attached to the finding. Platform overview at <a href="https://www.hackbox.ai/">hackbox.ai</a>; continuous verification on live targets at <a href="https://wormhole.hackbox.ai/">wormhole.hackbox.ai</a>.</p>
+<p>Inbound framing and outbound fetching share one property: the application decides from strings another component wrote. B32 covered the outbound half. HTTP request smuggling covers the inbound side of the same socket pool. The durable fix gives boundary ownership to one place, with every hop behind it reading messages that one parser already framed.</p>
+<h2>FAQ</h2>
+<p><strong>Does TLS close request smuggling?</strong></p>
+<p>TLS encrypts each hop. Both ends decrypt and parse the plaintext again, and gateway h2 to h1 conversion creates a new boundary. The disagreement sits in that parsing step.</p>
+<p><strong>Does a 400 response or a dropped request prove the bug is closed?</strong></p>
+<p>One parser rejected the message. Proof needs a second request observed by the back end, or a response for a path you never requested on your own connection. A block page records a parser rule, and the other pair stays untested.</p>
+<p><strong>Why does the finding vanish on staging?</strong></p>
+<p>Staging usually runs one server with fresh connections, missing both the parser pair and reuse. A clone with the same proxy and a keep-alive backend reproduces the boundary.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and AI agents that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p></article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/http-request-smuggling-two-parsers-one-connection.html">HTTP request smuggling: two parsers, one connection</a></li>
+<li><a href="/security-notes/ssrf-the-caller-picks-where-your-server-connects.html">SSRF: the caller picks where your server connects</a></li>
+<li><a href="/security-notes/retest-validation-three-drifts-that-flip-the-verdict.html">Retest validation: three drifts that flip the verdict</a></li>
+<li><a href="/security-notes/patch-diff-analysis-the-fix-ships-the-map.html">patch diff analysis: the fix ships the map</a></li>
+<li><a href="/security-notes/ai-agent-permissions-the-agent-runs-with-your-token.html">AI agent permissions: the agent runs with your token</a></li>
+<li><a href="/security-notes/multi-tenant-authorization-where-the-tenant-id-comes-from.html">multi-tenant authorization: where the tenant id comes from</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
