@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prototype pollution: one merge changes every lookup</title>
+<meta name="description" content="A nested key written onto Object.prototype changes what unrelated objects return in the same Node process. Trace the source, the property read and the runtime scope.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article><p>A team ran a Node.js admin console on a small worker pool. User preferences arrived as JSON, and the session layer merged them into a per-request settings object with a recursive deep merge. One account sent a preferences JSON body with a <code>__proto__</code> key carrying <code>canExport: true</code>. The validator checked top-level keys and let the nested object through. The merge assigned <code>canExport</code> onto <code>Object.prototype</code>. From that point on, every session in the same worker whose own settings lacked <code>canExport</code> read <code>true</code> when the export handler checked <code>settings.canExport</code>. One request changed the authorization lookup of other users. The malicious account never touched their records, and its own response held nothing unusual. That is prototype pollution inside one JavaScript runtime.</p>
+<p>Prototype pollution is a write onto a shared prototype through a key the application handled as ordinary data. When a lookup misses an own property, JavaScript walks the prototype chain before returning <code>undefined</code>. A merge or path setter that writes <code>__proto__</code> or <code>constructor.prototype</code> with attacker-controlled input places a property on a prototype that many objects inherit from. Those objects were never written to directly, yet their lookups change. A test fixes three variables: the source carrying the special key, the property read consuming the inherited value, and the runtime scope in which that prototype stays visible. Seeing <code>__proto__</code> echoed in your own response settles none of them.</p>
+<h2>Sources: where the special key survives</h2>
+<p><code>JSON.parse</code> keeps <code>__proto__</code> as an ordinary own property. Writing <code>__proto__</code> inside an object literal sets the prototype, which is why a hand-typed payload can behave differently from parsed JSON. Request body parsers and GraphQL variable maps pass the parsed key through untouched.</p>
+<p>Query and form parsers that expand bracket notation build the same path: <code>user[__proto__][role]=admin</code> turns into a nested assignment when a library walks the segments. Deep merge utilities, configuration loaders and custom <code>setByPath</code> helpers recurse into whichever key they receive. A validator that checks only top-level names misses the nested segment entirely.</p>
+<p>Stored data can carry the key as well. A record written to a database or a config file during an earlier import re-enters the application through deserialization long after the original request ended. The source is the parse step that rebuilds the object, wherever the bytes came from.</p>
+<p>A plain copy can do it too. <code>Object.assign(target, JSON.parse(body))</code> copies <code>__proto__</code> as an own key onto <code>target</code>, and <code>Object.assign</code> performs a direct assignment, so the prototype of <code>target</code> changes on the spot. No recursive utility is required for the write.</p>
+<h2>Sinks: which reads inherit the value</h2>
+<p>Reads such as <code>settings.canExport</code>, <code>obj[field]</code> and the <code>in</code> operator walk the prototype chain. <code>Object.keys</code>, <code>Object.entries</code>, spread syntax and <code>Object.hasOwn</code> stay on own properties. That split explains why one route changes behavior after a merge while a neighboring route keeps working on the same payload.</p>
+<p>The inherited value turns into impact through a gadget, a code path that already reads a property the application believes it controls. Authorization flags, role fields, template options, HTML escaping switches, redirect targets and error handlers all qualify. An overridden <code>toString</code> or <code>valueOf</code> changes string conversion and comparisons elsewhere in the process. A <code>then</code> property on a plain object can lead unrelated code to treat it as a promise.</p>
+<p>Some libraries build their target with <code>Object.create(null)</code>, which cuts the chain; others merge into <code>{}</code> and keep the shared prototype alive. Two handlers in one service can therefore react differently to the same nested key.</p>
+<p>A <code>for...in</code> loop enumerates inherited properties, while <code>Object.keys</code> lists own properties only. A template renderer or serializer that walks keys with <code>for...in</code> can leak a polluted value into output even when the rest of the handler guards its reads.</p>
+<h2>The shape of proof</h2>
+<p>A canary property separates a real finding from noise. Send a nested key that plants a value no legitimate code would set, then issue a clean request that constructs or receives a fresh object and reads that property. The change has to appear in the second request, from a separate session, with the canary value intact. Record the worker or process where the effect shows up, the moment it disappears, and whether a restart clears it. A property left on <code>Object.prototype</code> survives every request handled by that process until an overwrite or a restart removes it, so the report names the exact window in which other sessions saw the inherited value.</p>
+<p>HackBox traces the chain from the parse step to the property read and attaches the runtime scope to the payload. Platform overview at <a href="https://www.hackbox.ai/">hackbox.ai</a>; continuous verification on live targets at <a href="https://wormhole.hackbox.ai/">wormhole.hackbox.ai</a>.</p>
+<h2>Source and sink pairs that matter</h2>
+<table border='1' cellpadding='6'><tr><th>Source shape</th><th>What the parser does</th><th>Sink that consumes it</th><th>Evidence that counts</th><th>Common wrong call</th></tr><tr><td>JSON body <code>__proto__</code></td><td>keeps the key as an own property</td><td>recursive deep merge into <code>{}</code></td><td>a fresh object in a clean session returns the canary</td><td>the key echoed in your own response, logged as a bug</td></tr><tr><td>Bracket query <code>a[__proto__][x]</code></td><td>expands segments into nested objects</td><td><code>setByPath</code> or config loader</td><td>a separate request reads the inherited <code>x</code></td><td>assuming URL encoding blocks the key</td></tr><tr><td><code>constructor.prototype</code> in a nested map</td><td>passes the path segments intact</td><td>path setter assigning onto <code>constructor</code></td><td>objects created after the request inherit the canary</td><td>checking only top-level keys and calling it clean</td></tr><tr><td>Imported config or DB record</td><td>deserializes stored nested keys</td><td>object merge during startup or request handling</td><td>the canary reappears after the original request is gone</td><td>blaming the current HTTP input alone</td></tr><tr><td>Inherited <code>toString</code> or <code>then</code></td><td>writes a function or object onto the prototype</td><td>string conversion or promise detection</td><td>a clean handler takes the altered branch</td><td>treating a crash as proof of code execution</td></tr></table>
+<p>Mass assignment writes fields onto one object you can name. Second-order injection stores a string and lets another context interpret it. Prototype pollution changes the lookup result of objects you never wrote to, across requests that share a runtime. That scope is what makes a single nested key worth a full trace.</p>
+<h2>Fixes that hold</h2>
+<p>Reject <code>__proto__</code>, <code>constructor</code> and <code>prototype</code> anywhere in a parsed key path at the parser boundary, before any handler sees the object. Build dictionaries of untrusted keys with <code>Object.create(null)</code> and check permissions with <code>Object.hasOwn</code>. Patch the merge library that recurses into special keys. Freezing <code>Object.prototype</code> blocks the write for the whole process, though libraries that extend built-in prototypes can break. Each change closes the write; a fresh object that inherits no canary closes the finding.</p>
+<h2>FAQ</h2>
+<p><strong>Does JSON.parse protect against prototype pollution?</strong></p>
+<p>It preserves <code>__proto__</code> as a normal key, which is what makes the nested payload reach a merge helper. The danger sits in what the application does with the parsed object.</p>
+<p><strong>Why does the payload work on one endpoint and fail on another?</strong></p>
+<p>The source has to feed a merge or path setter, and the sink has to read through the prototype chain. A route that uses <code>Object.hasOwn</code> or <code>Object.create(null)</code> ignores the inherited property.</p>
+<p><strong>Does one request affect every user?</strong></p>
+<p>It affects objects that inherit from the polluted prototype inside the same process or worker. A multi-process deployment limits the blast radius to the worker that handled the request, until a restart or an overwrite removes the property.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and AI agents that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p></article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/prototype-pollution-one-merge-changes-every-lookup.html">Prototype pollution: one merge changes every lookup</a></li>
+<li><a href="/security-notes/web-cache-poisoning-one-response-stored-for-everyone.html">Web cache poisoning: one response stored for everyone</a></li>
+<li><a href="/security-notes/http-request-smuggling-two-parsers-one-connection.html">HTTP request smuggling: two parsers, one connection</a></li>
+<li><a href="/security-notes/ssrf-the-caller-picks-where-your-server-connects.html">SSRF: the caller picks where your server connects</a></li>
+<li><a href="/security-notes/retest-validation-three-drifts-that-flip-the-verdict.html">Retest validation: three drifts that flip the verdict</a></li>
+<li><a href="/security-notes/patch-diff-analysis-the-fix-ships-the-map.html">patch diff analysis: the fix ships the map</a></li>
+<li><a href="/security-notes/ai-agent-permissions-the-agent-runs-with-your-token.html">AI agent permissions: the agent runs with your token</a></li>
+<li><a href="/security-notes/multi-tenant-authorization-where-the-tenant-id-comes-from.html">multi-tenant authorization: where the tenant id comes from</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
