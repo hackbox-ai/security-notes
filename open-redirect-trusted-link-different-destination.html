@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open redirect: a trusted link with a different destination</title>
+<meta name="description" content="A 3xx response can send a signed-in user off an application with one unchecked parameter. Trace where the destination comes from, how validation parses it, and what the next hop carries.">
+<style>
+body{max-width:44rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a}
+h1{font-size:1.9rem;line-height:1.25;margin:0 0 1.5rem}
+h2{font-size:1.25rem;margin:2.2rem 0 .7rem}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:.5rem;font-size:.92rem;text-align:left}
+ul{padding-left:1.2rem}li{margin:.35rem 0}
+a{color:#0b5fff}
+nav.more{margin-top:2.5rem;border-top:1px solid #eee;padding-top:1rem}nav.more h2{font-size:1.1rem;margin:0 0 .5rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.9rem;color:#666}
+</style>
+</head>
+<body>
+<article><p>A SaaS console took a <code>return_to</code> parameter on its login page and reused it after authentication. The check looked reasonable at a glance: the destination had to start with <code>https://app.example.com</code>. Someone put <code>https://app.example.com.evil.test/settings</code> into a login link sent through email. The real login page rendered, the user entered a password, and the 302 response sent the browser to a lookalike dashboard on another host. The same parameter also fed an invite flow and an OAuth callback, so one weak check touched three different entry points. Nothing in the login request was forged; the application wrote the destination itself.</p>
+<p>An open redirect is a server telling the browser where to go next, using a value that came from the request. The server never fetches that address, which sets it apart from SSRF. The impact sits in the trust the user places in the starting domain: the link arrived from a real company address, the login happened on the real host, and the 302 turns that trust into traffic bound somewhere else. Finding one means tracing where the destination is read, how the check interprets it, and what follows the redirect.</p>
+<h2>Where the destination comes from</h2>
+<p>Redirect targets rarely appear in just one place. Login forms pass <code>next</code>, <code>return_to</code> or <code>redirect</code> through hidden fields so a user lands back on the page they wanted. OAuth flows keep <code>redirect_uri</code> in the authorize request and validate it before issuing a code. Password reset and email verification links embed a destination to bring the user back into the app. Invitation links, single sign-on handoffs and post-payment return URLs do the same thing. Client-side routers read query parameters and call <code>location.assign</code> or set <code>window.location.href</code>, which produces the same navigation without a 3xx response on the wire.</p>
+<p>Start by listing response codes 301, 302, 303, 307 and 308 along with any <code>Location</code> header that reflects request data. Then search front-end bundles for <code>location.href</code>, <code>location.replace</code>, <code>assign</code> and <code>redirect</code> fed by a query string or fragment. A parameter name that appears in several flows is worth more than a single isolated endpoint, because a fix applied to one route often leaves the others untouched.</p>
+<h2>How allowlists break</h2>
+<p>Prefix checks fail because a string starting with the expected host is not the same as a URL whose host equals it. <code>https://app.example.com.evil.test</code> passes <code>startswith("https://app.example.com")</code> while resolving to a completely different registrable domain. Protocol-relative values such as <code>//evil.test</code> inherit the current scheme and leave the origin. Backslashes get treated as slashes by some browsers and parsers, so <code>https://app.example.com\evil.test</code> can turn into a host of <code>app.example.com</code> followed by a path, or the reverse depending on which component reads it first.</p>
+<p>Encoding adds another layer. Percent-encoded slashes, mixed case in the scheme, tabs or newlines inside the URL, and userinfo like <code>https://app.example.com@evil.test</code> all change how the string is split before the check runs. A validator that strips the scheme, normalizes backslashes, then parses with a real URL library still has to decide what to allow: exact origin match, or a list of approved origins compared after parsing. Prefix matching on raw text should be treated as broken by default.</p>
+<p>There is also the chained case. If the application allows redirects to a partner host that has its own open redirect, the first hop is clean and the second hop leaves the trusted set. Allowlists that accept whole suffixes or wildcard subdomains widen that path further.</p>
+<h2>Why the next hop matters</h2>
+<p>The destination by itself is often rated low severity, and that rating can be right when the application leaks nothing into it. The interesting cases are the ones where a redirect carries something along. An OAuth authorize endpoint that appends a code to a caller-controlled <code>redirect_uri</code> hands that code straight to the external host. A login flow that sets a session cookie scoped to the application domain still leaves the user on a page that can collect credentials through a convincing copy. Referrer headers on the intermediate page can expose tokens placed in query strings.</p>
+<p>Client-side redirects matter for the same reason. A <code>location.assign</code> driven by a query parameter runs after scripts have loaded, so it can sit behind a login check and still move an authenticated user out of the application. Record the full chain from the initial request to the final page, including every intermediate status code, header and script-triggered navigation.</p>
+<p>HackBox checks redirect targets as part of access-control reviews, then follows the chain in a browser to see what actually crosses the boundary. Platform overview at <a href="https://www.hackbox.ai/">hackbox.ai</a>; continuous verification on live targets at <a href="https://wormhole.hackbox.ai/">wormhole.hackbox.ai</a>.</p>
+<h2>Evidence that survives review</h2>
+<p>A useful report shows the request that introduced the destination, the exact response header or script that acted on it, and the final host reached after following the chain. Include the parser difference if one exists: the value the application validated, the URL the browser constructed, and the host that resolved. A 302 pointing at an external domain that never resolves is weaker proof than one that lands on a controlled page with the user's session still present in the browser.</p>
+<p>For OAuth flows, capture the authorize request with its <code>redirect_uri</code>, the redirect that carries the code, and the code's lifetime. That turns a theoretical pointer into a concrete token-exposure path. Keep the allowlist rule you inferred from testing next to the bypass string so a developer can see which assumption failed.</p>
+<h2>Defenses that hold</h2>
+<table border='1' cellpadding='6'><tr><th>Control</th><th>What it blocks</th><th>Where it slips</th><th>What to verify</th></tr><tr><td>Exact origin allowlist after URL parsing</td><td>Prefix tricks, userinfo, backslashes, encoded separators</td><td>Wildcard entries and partner hosts with their own redirects</td><td>Compare scheme, host and port after normalization, then reject everything else</td></tr><tr><td>Relative paths only</td><td>Any off-site destination</td><td>Double slashes like <code>//evil.test</code> that parse as protocol-relative</td><td>Require a single initial slash and reject a second slash or backslash right after it</td></tr><tr><td>Fixed <code>redirect_uri</code> registration</td><td>OAuth code delivery to arbitrary hosts</td><td>Multiple registered URIs with loose wildcard matching</td><td>Match the full registered URI, path included, against the authorize parameter</td></tr><tr><td>Confirmation on external navigation</td><td>Silent handoff from a trusted domain</td><td>Pop-up blockers and users who accept the prompt anyway</td><td>Show the destination host clearly before leaving the application</td></tr><tr><td>Referrer and token hygiene</td><td>Credentials leaking through intermediate hops</td><td>Tokens placed in URLs that survive a redirect</td><td>Keep codes short-lived, single-use and bound to the expected client</td></tr></table>
+<p>Prefer storing a route key or an index server-side over accepting a URL from the client at all. When a destination must come from the request, parse it once, resolve it against the current origin, and compare the resulting origin against a closed allowlist. Put that check in a shared helper so login, OAuth, invites and client-side navigation all use the same rule. HackBox includes this review when mapping trust boundaries across authentication flows.</p>
+<h2>FAQ</h2>
+<p><strong>Does an open redirect leak credentials by itself?</strong></p>
+<p>Not automatically. The server returns a 3xx and the browser follows it; a session cookie scoped to the application does not go to the external host. Risk rises when the redirect carries an OAuth code, a reset token, or lands on a page built to collect a password from a user who still trusts the original domain.</p>
+<p><strong>Is checking for <code>https://</code> in the parameter enough?</strong></p>
+<p>No. A string can contain <code>https://</code> and still point outside the application, through a lookalike suffix, userinfo before the <code>@</code> sign, or a protocol-relative value after the scheme is stripped. Compare the parsed origin against an allowlist. Searching the raw text misses these cases.</p>
+<p><strong>Why does the same parameter appear in several flows?</strong></p>
+<p>Login, invites and OAuth callbacks each need to bring the user back somewhere, so teams copy the same redirect helper or write a new one per route. A bypass in one copy tends to show up in the others unless the validation lives in a single shared function.</p>
+<h2>Disclosure</h2>
+<p>HackBox builds automated penetration testing for web applications, APIs and AI agents that need repeatable verification. The observations here come from that work. All tests described were run with written permission.</p></article>
+<nav class="more">
+<h2>More notes</h2>
+<ul>
+<li><a href="/security-notes/open-redirect-trusted-link-different-destination.html">Open redirect: a trusted link with a different destination</a></li>
+<li><a href="/security-notes/clickjacking-your-click-their-frame.html">Clickjacking: your click, their frame</a></li>
+<li><a href="/security-notes/cross-site-request-forgery-session-is-real-intent-is-not.html">Cross-site request forgery: your session, their request</a></li>
+<li><a href="/security-notes/dom-clobbering-one-id-takes-over-a-variable.html">DOM clobbering: one id attribute takes over a script variable</a></li>
+<li><a href="/security-notes/prototype-pollution-one-merge-changes-every-lookup.html">Prototype pollution: one merge changes every lookup</a></li>
+<li><a href="/security-notes/web-cache-poisoning-one-response-stored-for-everyone.html">Web cache poisoning: one response stored for everyone</a></li>
+<li><a href="/security-notes/http-request-smuggling-two-parsers-one-connection.html">HTTP request smuggling: two parsers, one connection</a></li>
+<li><a href="/security-notes/ssrf-the-caller-picks-where-your-server-connects.html">SSRF: the caller picks where your server connects</a></li>
+<li><a href="/security-notes/retest-validation-three-drifts-that-flip-the-verdict.html">Retest validation: three drifts that flip the verdict</a></li>
+<li><a href="/security-notes/patch-diff-analysis-the-fix-ships-the-map.html">patch diff analysis: the fix ships the map</a></li>
+<li><a href="/security-notes/ai-agent-permissions-the-agent-runs-with-your-token.html">AI agent permissions: the agent runs with your token</a></li>
+<li><a href="/security-notes/multi-tenant-authorization-where-the-tenant-id-comes-from.html">multi-tenant authorization: where the tenant id comes from</a></li>
+<li><a href="/security-notes/authorization-drift-permission-outlives-role.html">Authorization drift: the permission that outlives the role</a></li>
+<li><a href="/security-notes/threat-modeling-a-diagram-is-a-hypothesis-not-a-finding.html">Threat modeling: a diagram is a hypothesis, not a finding</a></li>
+<li><a href="/security-notes/vulnerability-prioritization-why-98-not-first.html">Vulnerability prioritization: why 9.8 is not first</a></li>
+<li><a href="/security-notes/ssrf-allowlist-metadata-endpoint.html">SSRF: why the allowlist still reaches the metadata endpoint</a></li>
+<li><a href="/security-notes/business-logic-vulnerability.html">Business logic vulnerability: what scanners walk past</a></li>
+<li><a href="/security-notes/">Attack surface management: what your asset list missed</a></li>
+</ul>
+</nav>
+<footer>HackBox builds automated penetration testing. Product: <a href="https://wormhole.hackbox.ai">wormhole.hackbox.ai</a> · <a href="https://www.hackbox.ai">hackbox.ai</a></footer>
+</body>
+</html>
